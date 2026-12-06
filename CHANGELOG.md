@@ -4,6 +4,12 @@
 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/) · [Conventional Commits](https://www.conventionalcommits.org/).
 
+## v2.2.1 (2026-12-06)
+
+### Changed
+
+- Updated dependencies.
+
 ## v2.2.0 (2026-11-22)
 
 ### Fixed
