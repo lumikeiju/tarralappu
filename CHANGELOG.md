@@ -4,6 +4,12 @@
 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/) · [Conventional Commits](https://www.conventionalcommits.org/).
 
+## Unreleased
+
+### Changed
+
+- Updated Svelte to 5.61.1, Vite to 8.4.4, svelte-check to 4.8.1, and Prettier to 3.10.3.
+
 ## v2.2.1 (2026-12-06)
 
 ### Changed
