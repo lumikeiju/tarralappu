@@ -22,7 +22,7 @@ bun run build
 bun audit
 ```
 
-Build includes type checking and must report 0 errors/warnings; `bun check` runs the checker alone. Review any dependency advisories before release. Keep PRs focused; describe behavior changes, validation, and documentation impact. CI also checks formatting with `bun format:check`.
+Build includes type checking and must report 0 errors/warnings. Use `bun run check` to run svelte-check alone. Bun 1.5 reserves `bun check` for its built-in TypeScript checker. Review any dependency advisories before release. Keep PRs focused; describe behavior changes, validation, and documentation impact. CI also checks formatting with `bun format:check`.
 
 ## Releases
 

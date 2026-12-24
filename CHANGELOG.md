@@ -8,6 +8,7 @@
 
 ### Changed
 
+- Updated Bun and its TypeScript definitions to 1.5.0 for local development, CI, and beta builds.
 - Updated Svelte to 5.61.1, Vite to 8.4.4, svelte-check to 4.8.1, and Prettier to 3.10.3.
 
 ## v2.2.1 (2026-12-06)

@@ -15,7 +15,7 @@
   <a href="https://github.com/lumikeiju/tarralappu/actions/workflows/ci.yml"><img src="https://github.com/lumikeiju/tarralappu/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license" /></a>
   <a href="https://www.w3.org/TR/WCAG22/"><img src="https://img.shields.io/badge/accessibility-WCAG%202.2%20AA%20target-2ea44f" alt="Accessibility target: WCAG 2.2 Level AA" /></a>
-  <a href="https://bun.sh/"><img src="https://img.shields.io/badge/Bun-1.3.14-black?logo=bun" alt="Built with Bun 1.3.14" /></a>
+  <a href="https://bun.sh/"><img src="https://img.shields.io/badge/Bun-1.5.0-black?logo=bun" alt="Built with Bun 1.5.0" /></a>
 </p>
 
 <p align="center">
@@ -54,7 +54,7 @@ Tarralappu is a browser-based workspace for image generation through [OpenRouter
 
 ## Get started
 
-Use the [live app](https://lumikeiju.dev/tarralappu/) or run it locally. Local development requires [Bun](https://bun.sh/) 1.3.14 and a modern browser.
+Use the [live app](https://lumikeiju.dev/tarralappu/) or run it locally. Local development requires [Bun](https://bun.sh/) 1.5.0 and a modern browser.
 
 ```sh
 bun install
