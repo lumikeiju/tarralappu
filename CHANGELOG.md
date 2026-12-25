@@ -4,12 +4,11 @@
 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/) · [Conventional Commits](https://www.conventionalcommits.org/).
 
-## Unreleased
+## v2.2.2 (2026-12-24)
 
 ### Changed
 
-- Updated Bun and its TypeScript definitions to 1.5.0 for local development, CI, and beta builds.
-- Updated Svelte to 5.61.1, Vite to 8.4.4, svelte-check to 4.8.1, and Prettier to 3.10.3.
+- Updated dependencies.
 
 ## v2.2.1 (2026-12-06)
 
