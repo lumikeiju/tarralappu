@@ -18,7 +18,7 @@
     "svelte": "^5.61.1"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
     "@tsconfig/svelte": "^5.0.9",
     "@types/bun": "^1.5.0",
     "fake-indexeddb": "^6.2.9",
