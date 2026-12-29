@@ -26,7 +26,7 @@
         Includes retained sketches and Random text. Deleting a sketch removes
         its image-generation charges; Random costs remain.
     </span>
-    <span class="cost-value" class:near-cap={nearCap}>
+    <span class={["cost-value", { "near-cap": nearCap }]}>
         {formatUsd(total)}
         {#if cap !== null}
             <span class="cost-cap">/ {formatUsd(cap)}</span>
@@ -55,8 +55,7 @@
             aria-valuetext="{formatUsd(total)} of {formatUsd(cap ?? 0)}"
         >
             <div
-                class="cost-bar__fill"
-                class:near-cap={nearCap}
+                class={["cost-bar__fill", { "near-cap": nearCap }]}
                 style="width: {pct}%"
             ></div>
         </div>

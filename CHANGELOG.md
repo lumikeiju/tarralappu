@@ -8,6 +8,7 @@
 
 ### Changed
 
+- Updated to Svelte 5.63 and migrated deprecated component syntax.
 - Updated dependencies.
 
 ## v2.2.1 (2026-12-06)

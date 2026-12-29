@@ -1,6 +1,6 @@
 {
   "name": "tarralappu",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "private": true,
   "type": "module",
   "description": "Local harness for AI image generation via OpenRouter with a sticky-note theme.",
@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "idb": "^8.0.4",
-    "svelte": "^5.61.1"
+    "svelte": "^5.63.0"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.4.0",

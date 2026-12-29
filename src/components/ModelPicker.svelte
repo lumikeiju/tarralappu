@@ -101,7 +101,7 @@
             <fieldset class="creator-group pinned-group">
                 <legend>PINNED</legend>
                 {#each pinnedModels as m (m.id)}
-                    {@const tier = pricingTier(m.pricing, m.id)}
+                    {const tier = $derived(pricingTier(m.pricing, m.id))}
                     <div class="model-option">
                         <label class="model-choice">
                             <input
@@ -137,8 +137,7 @@
                         </label>
                         <button
                             type="button"
-                            class="pin-btn"
-                            class:pinned={isPinned(m.id)}
+                            class={["pin-btn", { pinned: isPinned(m.id) }]}
                             aria-pressed={isPinned(m.id)}
                             aria-label="Pin {m.name}"
                             title="Unpin model"
@@ -161,7 +160,7 @@
             <fieldset class="creator-group">
                 <legend>{group.label}</legend>
                 {#each group.models as m (m.id)}
-                    {@const tier = pricingTier(m.pricing, m.id)}
+                    {const tier = $derived(pricingTier(m.pricing, m.id))}
                     <div class="model-option">
                         <label class="model-choice">
                             <input
@@ -197,8 +196,7 @@
                         </label>
                         <button
                             type="button"
-                            class="pin-btn"
-                            class:pinned={isPinned(m.id)}
+                            class={["pin-btn", { pinned: isPinned(m.id) }]}
                             aria-pressed={isPinned(m.id)}
                             aria-label="Pin {m.name}"
                             title={isPinned(m.id) ? "Unpin model" : "Pin model"}

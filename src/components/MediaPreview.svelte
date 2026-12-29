@@ -95,7 +95,7 @@
     }
 </script>
 
-<div class="media-preview" class:compact>
+<div class={["media-preview", { compact }]}>
     {#if image}
         <img
             src={image.mime === "image/gif" && !playing
