@@ -30,6 +30,17 @@
     const parentInputCapHintId = `${uid}-parent-input-cap-hint`;
     const inputCapHintId = `${uid}-input-cap-hint`;
 
+    const styleRefDisabled = $derived(
+        !hasStyleRef ||
+            ((capabilities?.maxInputImages === 0 || inputCapReached()) &&
+                !attach.styleRef)
+    );
+    const layoutRefDisabled = $derived(
+        !hasLayoutRef ||
+            ((capabilities?.maxInputImages === 0 || inputCapReached()) &&
+                !attach.layoutRef)
+    );
+
     function currentImageCount(flags: AttachFlags): number {
         let n = parentImageCount;
         if (flags.styleRef && hasStyleRef) n++;
@@ -74,7 +85,7 @@
 <fieldset class="attach-checks">
     <legend class="sr-only">Attachments</legend>
 
-    <label class="check-label" class:disabled={!hasStyleDoc}>
+    <label class={["check-label", { disabled: !hasStyleDoc }]}>
         <input
             type="checkbox"
             checked={attach.styleDoc}
@@ -90,18 +101,11 @@
         </p>
     {/if}
 
-    <label
-        class="check-label"
-        class:disabled={!hasStyleRef ||
-            ((capabilities?.maxInputImages === 0 || inputCapReached()) &&
-                !attach.styleRef)}
-    >
+    <label class={["check-label", { disabled: styleRefDisabled }]}>
         <input
             type="checkbox"
             checked={attach.styleRef}
-            disabled={!hasStyleRef ||
-                ((capabilities?.maxInputImages === 0 || inputCapReached()) &&
-                    !attach.styleRef)}
+            disabled={styleRefDisabled}
             onchange={() => toggle("styleRef")}
             aria-describedby={!hasStyleRef
                 ? noStyleRefHintId
@@ -121,18 +125,11 @@
         </p>
     {/if}
 
-    <label
-        class="check-label"
-        class:disabled={!hasLayoutRef ||
-            ((capabilities?.maxInputImages === 0 || inputCapReached()) &&
-                !attach.layoutRef)}
-    >
+    <label class={["check-label", { disabled: layoutRefDisabled }]}>
         <input
             type="checkbox"
             checked={attach.layoutRef}
-            disabled={!hasLayoutRef ||
-                ((capabilities?.maxInputImages === 0 || inputCapReached()) &&
-                    !attach.layoutRef)}
+            disabled={layoutRefDisabled}
             onchange={() => toggle("layoutRef")}
             aria-describedby={!hasLayoutRef
                 ? noLayoutRefHintId

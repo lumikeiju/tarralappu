@@ -270,8 +270,7 @@
 </script>
 
 <article
-    class="sketch-card card"
-    class:pending-trash={isPendingTrash}
+    class={["sketch-card card", { "pending-trash": isPendingTrash }]}
     aria-label="Sketch {sketch.order + 1}: {sketch.prompt.slice(0, 60) ||
         'Draft'}"
     style="--note-rotation: {rotation}deg"
@@ -479,8 +478,10 @@
     <!-- Result image -->
     {#if sketch.resultImageIds.length > 0}
         <div
-            class="result-gallery"
-            class:single={sketch.resultImageIds.length === 1}
+            class={[
+                "result-gallery",
+                { single: sketch.resultImageIds.length === 1 }
+            ]}
             aria-label="Generated images"
         >
             {#each sketch.resultImageIds as imageId, index (imageId)}

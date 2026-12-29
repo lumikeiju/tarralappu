@@ -99,7 +99,7 @@
 </script>
 
 {#snippet modelOption(m: ModelCapabilities, displayName: string)}
-    {@const tier = pricingTier(m.pricing, m.id)}
+    {const tier = $derived(pricingTier(m.pricing, m.id))}
     <div class="model-option">
         <label class="model-choice">
             <input
@@ -123,8 +123,7 @@
         </label>
         <button
             type="button"
-            class="pin-btn"
-            class:pinned={isPinned(m.id)}
+            class={["pin-btn", { pinned: isPinned(m.id) }]}
             aria-pressed={isPinned(m.id)}
             aria-label="Pin {m.name}"
             title={isPinned(m.id) ? "Unpin model" : "Pin model"}
