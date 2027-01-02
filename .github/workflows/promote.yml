@@ -340,31 +340,42 @@ jobs:
             exit 1
           fi
 
-      - name: Build stable GitHub Pages site
+      - name: Wait for the stable GitHub Pages build
         if: ${{ inputs.action == 'stable' }}
         env:
           DEPLOYMENT_COMMIT: ${{ steps.publish_branch.outputs.deployment_commit }}
         run: |
           set -euo pipefail
-          build_url="$(gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --jq .url)"
+          builds="repos/$GITHUB_REPOSITORY/pages/builds"
+          seen=false
           for attempt in {1..60}; do
-            build="$(gh api "$build_url")"
-            status="$(jq -r '.status' <<< "$build")"
-            if [[ "$status" == "built" ]]; then
-              if [[ "$(jq -r '.commit' <<< "$build")" != "$DEPLOYMENT_COMMIT" ]]; then
-                echo "::error::Pages built a different stable commit."
+            build="$(gh api "$builds?per_page=1" --jq '.[0] | [.commit, .status, .error.message] | @tsv')"
+            read -r commit status message <<< "$build"
+            if [[ "$commit" == "$DEPLOYMENT_COMMIT" ]]; then
+              seen=true
+              if [[ "$status" == "built" ]]; then
+                echo "Published stable commit $DEPLOYMENT_COMMIT." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              if [[ "$status" == "errored" ]]; then
+                echo "::error::${message:-Stable Pages build failed.}"
                 exit 1
               fi
-              echo "Published stable commit $DEPLOYMENT_COMMIT." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            if [[ "$status" == "errored" ]]; then
-              echo "::error::$(jq -r '.error.message' <<< "$build")"
+            elif [[ "$seen" == true ]]; then
+              echo "::error::A different commit superseded the stable Pages build."
               exit 1
+            elif (( attempt == 4 )); then
+              # Give the stable push 30 seconds to queue Pages before requesting a build ourselves.
+              stable_commit="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/stable" --jq .object.sha)"
+              if [[ "$stable_commit" != "$DEPLOYMENT_COMMIT" ]]; then
+                echo "::error::The stable branch changed before the Pages build."
+                exit 1
+              fi
+              gh api --method POST "$builds" --silent
             fi
             sleep 10
           done
-          echo "::error::Timed out waiting for the stable Pages build."
+          echo "::error::Timed out waiting for Pages to build $DEPLOYMENT_COMMIT."
           exit 1
 
       - name: Publish stable GitHub release
