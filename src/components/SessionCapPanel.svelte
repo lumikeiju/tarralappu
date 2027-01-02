@@ -1,10 +1,21 @@
 <script lang="ts">
-    import { boardState, updateBoardSettings } from "../lib/state/board.svelte";
+    import { boardState, updateSessionCap } from "../lib/state/board.svelte";
+    import { readCostCap } from "../lib/openrouter/cost";
 
-    function onSessionCapChange(e: Event) {
-        const val = parseFloat((e.target as HTMLInputElement).value);
-        const cap = isNaN(val) || val <= 0 ? null : val;
-        void updateBoardSettings({ sessionCostCapUsd: cap });
+    let error = $state("");
+    async function onSessionCapChange(event: FocusEvent) {
+        const input = event.currentTarget as HTMLInputElement;
+        error = "";
+        try {
+            await updateSessionCap(readCostCap(input));
+        } catch (cause) {
+            input.value =
+                boardState.board?.settings.sessionCostCapUsd?.toString() ?? "";
+            error =
+                cause instanceof Error
+                    ? cause.message
+                    : "Could not save the session cap.";
+        }
     }
 </script>
 
@@ -21,14 +32,17 @@
         class="cap-input"
         aria-describedby="cap-hint"
     />
+    {#if error}<p role="alert" class="panel-hint">{error}</p>{/if}
     <p class="panel-hint" id="cap-hint">
-        Local estimate only, not a provider billing limit.
+        Zero blocks new requests. Leave blank for no cap. This local estimate
+        cannot limit provider charges.
     </p>
     <details class="cap-details">
         <summary>How this cap works</summary>
         <p>
-            Known estimates reserve budget. If a request cannot be estimated, it
-            may exceed this cap. Set a spending limit in OpenRouter for a
+            Known estimates reserve budget in this tab. Other tabs can spend
+            against the same key. If a request cannot be estimated, it may
+            exceed this cap. Set a spending limit in OpenRouter for a
             provider-enforced billing cap.
         </p>
         <p>

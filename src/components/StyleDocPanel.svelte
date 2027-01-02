@@ -2,7 +2,7 @@
     import { onDestroy, tick } from "svelte";
     import {
         boardState,
-        updateBoardSettings,
+        updateStyleDoc,
         generateRandomStyleGuide,
         randomTextGeneration,
         getSessionBudgetUsed
@@ -15,8 +15,7 @@
     const cap = $derived(boardState.board?.settings.sessionCostCapUsd ?? null);
     const capReached = $derived(cap !== null && getSessionBudgetUsed() >= cap);
 
-    let debounceTimer: ReturnType<typeof setTimeout>;
-    let pendingStyleDoc: string | undefined;
+    let latestSave: Promise<void> | undefined;
     let controller: AbortController | undefined;
     let generating = $state(false);
     let error = $state("");
@@ -28,25 +27,19 @@
     let destroyed = false;
 
     function onInput(e: Event) {
-        const val = (e.target as HTMLTextAreaElement).value;
-        pendingStyleDoc = val;
+        const styleDoc = (e.target as HTMLTextAreaElement).value;
         error = "";
         errorRaw = null;
         status = "";
-        clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-            pendingStyleDoc = undefined;
-            void updateBoardSettings({ styleDoc: val }).catch(
-                (cause: unknown) => {
-                    error = humanizeError(cause);
-                }
-            );
-        }, 400);
+        const save = updateStyleDoc(styleDoc);
+        latestSave = save;
+        void save.catch((cause: unknown) => {
+            if (latestSave === save) error = humanizeError(cause);
+        });
     }
 
     async function randomize() {
         if (generating) return;
-        clearTimeout(debounceTimer);
         error = "";
         errorRaw = null;
         status = "";
@@ -55,11 +48,7 @@
         await tick();
         cancelButton?.focus();
         try {
-            if (pendingStyleDoc !== undefined) {
-                const value = pendingStyleDoc;
-                pendingStyleDoc = undefined;
-                await updateBoardSettings({ styleDoc: value });
-            }
+            await latestSave;
             const result = await generateRandomStyleGuide({
                 signal: controller.signal
             });
@@ -93,7 +82,6 @@
 
     onDestroy(() => {
         destroyed = true;
-        clearTimeout(debounceTimer);
         controller?.abort();
     });
 </script>

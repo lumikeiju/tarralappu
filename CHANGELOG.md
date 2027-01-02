@@ -4,6 +4,29 @@
 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/) · [Conventional Commits](https://www.conventionalcommits.org/).
 
+## v2.2.3 (2026-12-30)
+
+### Security
+
+- Stopped queued jobs when the API key changed and kept replacement style text and images out of earlier requests.
+- Kept echoed credentials and embedded images out of diagnostics and saved provider metadata.
+- Restricted production API connections to OpenRouter and tightened checks on previews and saved SVGs.
+
+### Fixed
+
+- Prevented duplicate submissions of the same sketch across tabs in browsers with Web Locks.
+- Used the latest edits for retries, forks, copies, and Prompt Board drafts.
+- Saved draft batches, forks, results, and deletions atomically with their images.
+- Honored zero-dollar caps, enforced the eight-job limit, and counted reported charges on failed requests.
+- Kept the previous output in chat refinements and rejected incomplete stream events.
+- Let drafts recover from unavailable model options and failed saves.
+- Synchronized image descriptions across previews and kept keyboard focus visible.
+
+### Changed
+
+- Sped up forks on large boards and reduced repeated parsing of streamed images.
+- Consolidated draft creation, board recovery, and image ownership updates.
+
 ## v2.2.2 (2026-12-24)
 
 ### Changed

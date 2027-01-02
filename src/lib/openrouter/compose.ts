@@ -12,24 +12,34 @@ import type {
   SketchRequestSnapshot
 } from "../db/schema";
 import { effectiveOption, supportsReasoningEffort } from "./capabilities";
-import { effectiveInputImages, imageRequestOptions } from "./options";
+import {
+  effectiveInputImages,
+  imageRequestOptions,
+  unsupportedOutputReset
+} from "./options";
+
+export type RequestContext = Pick<
+  BoardSettings,
+  "styleDoc" | "styleRefImageId" | "layoutRefImageId"
+>;
 
 export interface ComposeInput {
   sketch: Sketch;
   /** All sketches in the chain, ordered by .order */
   chainSketches: Sketch[];
-  boardSettings: BoardSettings;
+  boardSettings: RequestContext;
   capabilities: ModelCapabilities;
   /** Returns base64 data URL for a stored image ID */
   getImageBase64: (id: ID) => Promise<string>;
 }
 
-export interface ComposeResult {
-  body: CompletionRequest | ImageGenerationRequest;
-  generationApi: "images" | "chat";
+export type ComposeResult = {
   snapshot: SketchRequestSnapshot;
   inputImageCount: number;
-}
+} & (
+  | { generationApi: "images"; body: ImageGenerationRequest }
+  | { generationApi: "chat"; body: CompletionRequest }
+);
 
 function ordinal(n: number): string {
   return (
@@ -48,20 +58,19 @@ function ordinal(n: number): string {
 
 /** Build label text for reference images in the current turn. */
 function buildRefLabels(
-  styleRef: boolean,
-  layoutRef: boolean,
-  hasStyleRefAsset: boolean,
-  hasLayoutRefAsset: boolean
+  attach: Sketch["attach"],
+  settings: RequestContext,
+  offset = 0
 ): string {
   const lines: string[] = [];
-  let idx = 0;
-  if (styleRef && hasStyleRefAsset) {
+  let idx = offset;
+  if (attach.styleRef && settings.styleRefImageId) {
     idx++;
     lines.push(
       `The ${ordinal(idx)} attached image is a STYLE REFERENCE — match its palette, texture, lighting, and mood; do not copy its subject.`
     );
   }
-  if (layoutRef && hasLayoutRefAsset) {
+  if (attach.layoutRef && settings.layoutRefImageId) {
     idx++;
     lines.push(
       `The ${ordinal(idx)} attached image is a LAYOUT REFERENCE — match its composition and element placement; ignore its colours and content.`
@@ -70,112 +79,112 @@ function buildRefLabels(
   return lines.join("\n");
 }
 
-/** Build user message content for a given prompt + attach flags. */
-async function buildUserMessage(opts: {
-  prompt: string;
-  attach: Sketch["attach"];
-  boardSettings: BoardSettings;
-  conversational: boolean;
-  isRefinement: boolean;
-  getImageBase64: (id: ID) => Promise<string>;
-  loadImages?: boolean;
-}): Promise<{ parts: ContentPart[]; imageRefs: ID[]; text: string }> {
-  const {
-    prompt,
-    attach,
-    boardSettings,
-    conversational,
-    isRefinement,
-    getImageBase64
-  } = opts;
+type SnapshotMessage = SketchRequestSnapshot["messages"][number];
+
+function requestText(sketch: Sketch): string {
+  const label =
+    sketch.parentSketchId === null ? "REQUEST" : "REFINEMENT REQUEST";
+  return `[${label}]\n${sketch.prompt}`;
+}
+
+/** Plan a user turn before loading any image bytes. */
+function buildUserMessage(
+  sketch: Sketch,
+  boardSettings: RequestContext,
+  conversational: boolean
+): SnapshotMessage {
+  const { attach } = sketch;
+  const { styleRefImageId, layoutRefImageId } = boardSettings;
   const textParts: string[] = [];
-  const imageRefs: ID[] = [];
-  const imageParts: ContentPart[] = [];
+  const styleDoc = boardSettings.styleDoc.trim();
 
-  const hasStyleDoc = boardSettings.styleDoc.trim().length > 0;
-  const hasStyleRef = boardSettings.styleRefImageId !== null;
-  const hasLayoutRef = boardSettings.layoutRefImageId !== null;
-
-  // Style doc
-  if (attach.styleDoc && hasStyleDoc) {
-    textParts.push(`[STYLE GUIDE]\n${boardSettings.styleDoc.trim()}`);
+  if (attach.styleDoc && styleDoc) {
+    textParts.push(`[STYLE GUIDE]\n${styleDoc}`);
   }
+  if (conversational) {
+    const label = buildRefLabels(attach, boardSettings);
+    if (label) textParts.push(label);
+  }
+  textParts.push(requestText(sketch));
 
-  // Reference labels (conversational models know their images have roles)
-  if (conversational && (attach.styleRef || attach.layoutRef)) {
-    const labelText = buildRefLabels(
-      attach.styleRef,
-      attach.layoutRef,
-      hasStyleRef,
-      hasLayoutRef
+  return {
+    role: "user",
+    text: textParts.join("\n\n"),
+    imageRefs: [
+      ...(attach.styleRef && styleRefImageId ? [styleRefImageId] : []),
+      ...(attach.layoutRef && layoutRefImageId ? [layoutRefImageId] : [])
+    ]
+  };
+}
+
+function validateImageCount(count: number, capabilities: ModelCapabilities) {
+  const { minInputImages, maxInputImages } = capabilities;
+  if (count < minInputImages || count > maxInputImages) {
+    throw new Error(
+      `This model accepts ${minInputImages}-${maxInputImages} input images. ${count} are selected.`
     );
-    if (labelText) textParts.push(labelText);
   }
-
-  // Refinement label
-  if (isRefinement) {
-    textParts.push(`[REFINEMENT REQUEST]\n${prompt}`);
-  } else {
-    textParts.push(`[REQUEST]\n${prompt}`);
-  }
-
-  const text = textParts.join("\n\n");
-
-  // Style ref image (before layout ref to match labels)
-  if (attach.styleRef && boardSettings.styleRefImageId) {
-    imageRefs.push(boardSettings.styleRefImageId);
-    if (opts.loadImages !== false) {
-      const b64 = await getImageBase64(boardSettings.styleRefImageId);
-      imageParts.push({ type: "image_url", image_url: { url: b64 } });
-    }
-  }
-  // Layout ref image
-  if (attach.layoutRef && boardSettings.layoutRefImageId) {
-    imageRefs.push(boardSettings.layoutRefImageId);
-    if (opts.loadImages !== false) {
-      const b64 = await getImageBase64(boardSettings.layoutRefImageId);
-      imageParts.push({ type: "image_url", image_url: { url: b64 } });
-    }
-  }
-
-  const parts: ContentPart[] = [{ type: "text", text }, ...imageParts];
-  return { parts, imageRefs, text };
 }
 
-function countImages(messages: ChatMessage[]): number {
-  let n = 0;
-  for (const msg of messages) {
-    if (Array.isArray(msg.content)) {
-      n += msg.content.filter((p) => p.type === "image_url").length;
+function buildChatHistory(
+  sketch: Sketch,
+  chainSketches: Sketch[],
+  boardSettings: RequestContext,
+  remainingInputs: number
+): SnapshotMessage[] {
+  const byId = new Map(
+    chainSketches.map((ancestor) => [ancestor.id, ancestor])
+  );
+  const history: SnapshotMessage[] = [];
+  const globalRefs = new Set([
+    boardSettings.styleRefImageId,
+    boardSettings.layoutRefImageId
+  ]);
+  const seen = new Set([sketch.id]);
+  let parentId = sketch.parentSketchId;
+  while (parentId !== null && !seen.has(parentId)) {
+    seen.add(parentId);
+    const ancestor = byId.get(parentId);
+    if (!ancestor || ancestor.resultImageIds.length === 0) break;
+    const savedUser = ancestor.requestSnapshot?.messages.at(-1);
+    // Old global references can be released when the board changes. Reusing
+    // the current attachments here would send images the ancestor never used.
+    const user =
+      ancestor.requestSnapshot?.api !== "images" &&
+      savedUser?.role === "user" &&
+      (history.length > 0 ||
+        savedUser.imageRefs.length + ancestor.resultImageIds.length <=
+          remainingInputs) &&
+      savedUser.imageRefs.every((id) => globalRefs.has(id))
+        ? savedUser
+        : {
+            role: "user" as const,
+            text: requestText(ancestor),
+            imageRefs: []
+          };
+    const pairCount = user.imageRefs.length + ancestor.resultImageIds.length;
+    if (pairCount > remainingInputs) {
+      if (!history.length)
+        throw new Error(
+          "The previous output and selected references exceed this model's input limit. Remove a reference or choose a different model."
+        );
+      break;
     }
+    remainingInputs -= pairCount;
+    history.push(
+      { role: "assistant", text: "", imageRefs: ancestor.resultImageIds },
+      user
+    );
+    parentId = ancestor.parentSketchId;
   }
-  return n;
-}
-
-/** Truncate oldest user+assistant pairs (that carry images) until within cap. */
-function truncateHistoryToFitCap(
-  messages: ChatMessage[],
-  maxImages: number
-): ChatMessage[] {
-  const result = [...messages];
-  // Always keep the last message (current user turn)
-  while (countImages(result) > maxImages && result.length > 1) {
-    const firstAssistIdx = result.findIndex((m) => m.role === "assistant");
-    if (firstAssistIdx === -1) break;
-    // Remove the assistant message and its preceding user message
-    result.splice(firstAssistIdx, 1);
-    if (result.length > 1 && result[0].role === "user") {
-      result.splice(0, 1);
-    }
-  }
-  return result;
+  return history.reverse();
 }
 
 function buildImageApiLabels(
   sourceImageIds: ID[],
   parentImageIds: ID[],
   attach: Sketch["attach"],
-  boardSettings: BoardSettings,
+  boardSettings: RequestContext,
   baseImageId?: ID | null
 ): string {
   const lines: string[] = [];
@@ -190,18 +199,8 @@ function buildImageApiLabels(
           : `The ${ordinal(index)} attached image is a SUBJECT REFERENCE — use its details as directed by the request.`
     );
   }
-  if (attach.styleRef && boardSettings.styleRefImageId) {
-    index++;
-    lines.push(
-      `The ${ordinal(index)} attached image is a STYLE REFERENCE — match its palette, texture, lighting, and mood; do not copy its subject.`
-    );
-  }
-  if (attach.layoutRef && boardSettings.layoutRefImageId) {
-    index++;
-    lines.push(
-      `The ${ordinal(index)} attached image is a LAYOUT REFERENCE — match its composition and element placement; ignore its colours and content.`
-    );
-  }
+  const globals = buildRefLabels(attach, boardSettings, index);
+  if (globals) lines.push(globals);
   return lines.join("\n");
 }
 
@@ -216,32 +215,9 @@ async function composeImageApiRequest(
   const parentImageIds = parent?.resultImageIds ?? [];
   const sourceImageIds = effectiveInputImages(sketch, parentImageIds);
   const baseImageId = sketch.editSourceImageId ?? sketch.markup?.baseImageId;
-  const settingsImageIds = [
-    ...(sketch.attach.styleRef && boardSettings.styleRefImageId
-      ? [boardSettings.styleRefImageId]
-      : []),
-    ...(sketch.attach.layoutRef && boardSettings.layoutRefImageId
-      ? [boardSettings.layoutRefImageId]
-      : [])
-  ];
-  const imageRefs = [...sourceImageIds, ...settingsImageIds];
-  if (
-    imageRefs.length < capabilities.minInputImages ||
-    imageRefs.length > capabilities.maxInputImages
-  ) {
-    throw new Error(
-      `This model accepts ${capabilities.minInputImages}-${capabilities.maxInputImages} input images; ${imageRefs.length} are selected.`
-    );
-  }
-  const built = await buildUserMessage({
-    prompt: sketch.prompt,
-    attach: sketch.attach,
-    boardSettings,
-    conversational: false,
-    isRefinement: parent !== undefined,
-    getImageBase64,
-    loadImages: false
-  });
+  const user = buildUserMessage(sketch, boardSettings, false);
+  const imageRefs = [...sourceImageIds, ...user.imageRefs];
+  validateImageCount(imageRefs.length, capabilities);
   const promptParts = [
     !baseImageId && sourceImageIds.some((id) => parentImageIds.includes(id))
       ? "[PREVIOUS OUTPUTS]\nUse the attached previous output images as the starting point for this edit."
@@ -253,7 +229,7 @@ async function composeImageApiRequest(
       boardSettings,
       baseImageId
     ),
-    built.text
+    user.text
   ].filter(Boolean);
   const prompt = promptParts.join("\n\n");
   if (prompt.length > 32_000)
@@ -261,11 +237,13 @@ async function composeImageApiRequest(
       "The composed prompt, including style context and reference labels, exceeds 32,000 characters."
     );
 
-  const body: ImageGenerationRequest = {
+  // Keep bytes out of the snapshot by adding them only to the outgoing body.
+  const parameters = {
     model: sketch.modelId,
     prompt,
     ...imageRequestOptions(sketch, capabilities, imageRefs.length > 0)
   };
+  const body: ImageGenerationRequest = { ...parameters };
   if (sketch.markup) {
     if (!capabilities.advanced.markup)
       throw new Error(
@@ -299,31 +277,8 @@ async function composeImageApiRequest(
     { role: "user", text: prompt, imageRefs }
   ];
   const snapshotRequest: NonNullable<SketchRequestSnapshot["image_request"]> = {
-    model: body.model,
-    prompt: body.prompt,
-    ...(body.n !== undefined ? { n: body.n } : {}),
-    ...(body.resolution ? { resolution: body.resolution } : {}),
-    ...(body.aspect_ratio ? { aspect_ratio: body.aspect_ratio } : {}),
-    ...(body.quality ? { quality: body.quality } : {}),
-    ...(body.output_format ? { output_format: body.output_format } : {}),
-    ...(body.background ? { background: body.background } : {}),
-    ...(body.output_compression !== undefined
-      ? { output_compression: body.output_compression }
-      : {}),
-    ...(body.seed !== undefined ? { seed: body.seed } : {}),
-    ...(body.size ? { size: body.size } : {}),
-    ...(body.frame_count !== undefined
-      ? { frame_count: body.frame_count }
-      : {}),
-    ...(body.frame_duration_ms !== undefined
-      ? { frame_duration_ms: body.frame_duration_ms }
-      : {}),
-    ...(body.partial_images !== undefined
-      ? { partial_images: body.partial_images }
-      : {}),
-    ...(body.provider ? { provider: body.provider } : {}),
+    ...parameters,
     ...(sketch.markup ? { markupImageId: sketch.markup.imageId } : {}),
-    stream: body.stream,
     imageRefs
   };
 
@@ -347,129 +302,82 @@ export async function composeRequest(
 ): Promise<ComposeResult> {
   const { sketch, chainSketches, boardSettings, capabilities, getImageBase64 } =
     input;
+  if (!sketch.prompt.trim())
+    throw new Error("Enter a prompt before generating.");
+  if (
+    sketch.parentSketchId &&
+    !chainSketches.find((item) => item.id === sketch.parentSketchId)
+      ?.resultImageIds.length
+  )
+    throw new Error(
+      "The previous output is unavailable. Reload the board before refining."
+    );
   if (capabilities.generationApi === "images") {
     return composeImageApiRequest(input);
   }
+  if (
+    sketch.referenceImageIds?.length ||
+    sketch.editSourceImageId ||
+    sketch.markup
+  )
+    throw new Error(
+      "This sketch uses Image API references or markup. Reload the model catalog before generating."
+    );
+  if (unsupportedOutputReset(sketch, capabilities))
+    throw new Error(
+      "The saved output settings require the Image API. Reload the model catalog or reset unavailable settings before generating."
+    );
   const {
     conversational,
     maxInputImages,
     outputModalities,
     supportsImageConfig
   } = capabilities;
-  const isRoot = sketch.parentSketchId === null;
+  const current = buildUserMessage(sketch, boardSettings, conversational);
+  if (sketch.parentSketchId !== null && !conversational) {
+    const parent = chainSketches.find((s) => s.id === sketch.parentSketchId);
+    current.imageRefs.unshift(...(parent?.resultImageIds ?? []));
+  }
+  if (current.imageRefs.length > maxInputImages) {
+    validateImageCount(current.imageRefs.length, capabilities);
+  }
+  const snapshotMessages = [
+    ...(conversational && sketch.parentSketchId !== null
+      ? buildChatHistory(
+          sketch,
+          chainSketches,
+          boardSettings,
+          maxInputImages - current.imageRefs.length
+        )
+      : []),
+    current
+  ];
+  const inputImageCount = snapshotMessages.reduce(
+    (count, message) => count + message.imageRefs.length,
+    0
+  );
+  validateImageCount(inputImageCount, capabilities);
 
   const messages: ChatMessage[] = [];
-  const snapshotMessages: SketchRequestSnapshot["messages"] = [];
-
-  if (isRoot) {
-    // Single user message for a root sketch
-    const { parts, imageRefs, text } = await buildUserMessage({
-      prompt: sketch.prompt,
-      attach: sketch.attach,
-      boardSettings,
-      conversational,
-      isRefinement: false,
-      getImageBase64
-    });
-    messages.push({ role: "user", content: parts });
-    snapshotMessages.push({ role: "user", text, imageRefs });
-  } else if (conversational) {
-    // Full conversation thread for conversational models
-    const ancestors = chainSketches
-      .filter((s) => s.order < sketch.order)
-      .sort((a, b) => a.order - b.order);
-
-    for (const ancestor of ancestors) {
-      const isAncestorRoot = ancestor.parentSketchId === null;
-      const { parts, imageRefs, text } = await buildUserMessage({
-        prompt: ancestor.prompt,
-        attach: ancestor.attach,
-        boardSettings,
-        conversational,
-        isRefinement: !isAncestorRoot,
-        getImageBase64
+  for (const message of snapshotMessages) {
+    const content: ContentPart[] = message.text
+      ? [{ type: "text", text: message.text }]
+      : [];
+    for (const id of message.imageRefs) {
+      content.push({
+        type: "image_url",
+        image_url: { url: await getImageBase64(id) }
       });
-      messages.push({ role: "user", content: parts });
-      snapshotMessages.push({ role: "user", text, imageRefs });
-
-      // Assistant reply carries the generated image(s)
-      if (ancestor.resultImageIds.length > 0) {
-        const imgParts: ContentPart[] = [];
-        for (const imgId of ancestor.resultImageIds) {
-          const b64 = await getImageBase64(imgId);
-          imgParts.push({ type: "image_url", image_url: { url: b64 } });
-        }
-        messages.push({ role: "assistant", content: imgParts });
-        snapshotMessages.push({
-          role: "assistant",
-          text: "",
-          imageRefs: ancestor.resultImageIds
-        });
-      }
     }
-
-    // Current turn
-    const { parts, imageRefs, text } = await buildUserMessage({
-      prompt: sketch.prompt,
-      attach: sketch.attach,
-      boardSettings,
-      conversational,
-      isRefinement: true,
-      getImageBase64
-    });
-    messages.push({ role: "user", content: parts });
-    snapshotMessages.push({ role: "user", text, imageRefs });
-  } else {
-    // Image-to-image fallback for non-conversational models
-    const parent = chainSketches.find((s) => s.id === sketch.parentSketchId);
-    const parentImageIds = parent?.resultImageIds ?? [];
-
-    const {
-      parts: refParts,
-      imageRefs: refRefs,
-      text
-    } = await buildUserMessage({
-      prompt: sketch.prompt,
-      attach: sketch.attach,
-      boardSettings,
-      conversational: false,
-      isRefinement: false,
-      getImageBase64
-    });
-
-    // Parent image goes first, then style/layout refs
-    const textPart = refParts.find((p) => p.type === "text")!;
-    const allParts: ContentPart[] = [textPart];
-    for (const imgId of parentImageIds) {
-      const b64 = await getImageBase64(imgId);
-      allParts.push({ type: "image_url", image_url: { url: b64 } });
-    }
-    for (const p of refParts.filter((p) => p.type === "image_url")) {
-      allParts.push(p);
-    }
-
-    messages.push({ role: "user", content: allParts });
-    snapshotMessages.push({
-      role: "user",
-      text,
-      imageRefs: [...parentImageIds, ...refRefs]
-    });
+    messages.push({ role: message.role, content });
   }
-
-  // Apply input-image cap
-  let finalMessages = messages;
-  if (countImages(messages) > maxInputImages && conversational) {
-    finalMessages = truncateHistoryToFitCap(messages, maxInputImages);
-  }
-  const inputImageCount = countImages(finalMessages);
-  const sentMessages = new Set(finalMessages);
 
   const streamRequested =
     capabilities.supportsStreaming && sketch.streamEnabled;
 
   const body: CompletionRequest = {
     model: sketch.modelId,
-    messages: finalMessages,
+    messages,
     modalities: outputModalities,
     stream: streamRequested,
     usage: { include: true }
@@ -510,9 +418,7 @@ export async function composeRequest(
     image_config: body.image_config,
     ...(body.reasoning ? { reasoning: body.reasoning } : {}),
     stream: streamRequested,
-    messages: snapshotMessages.filter((_, index) =>
-      sentMessages.has(messages[index]!)
-    )
+    messages: snapshotMessages
   };
 
   return { body, generationApi: "chat", snapshot, inputImageCount };

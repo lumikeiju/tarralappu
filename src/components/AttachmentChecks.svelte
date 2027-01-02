@@ -75,9 +75,15 @@
 
     function toggle(field: keyof AttachFlags) {
         const next = { ...attach, [field]: !attach[field] };
-        // Check if the result would exceed the model's maxInputImages
-        const maxImages = capabilities?.maxInputImages ?? 99;
-        if (currentImageCount(next) > maxImages) return; // silently block
+        // Only additions are limited. A draft may already be over its input
+        // limit after discovery, and removing one reference may not be enough.
+        if (
+            field !== "styleDoc" &&
+            next[field] &&
+            capabilities &&
+            currentImageCount(next) > capabilities.maxInputImages
+        )
+            return;
         onChange(next);
     }
 </script>

@@ -39,13 +39,11 @@ export function creatorKey(id: string): string {
 }
 
 export function creatorLabel(key: string): string {
-  return (
-    CREATOR_LABELS[key] ??
-    key
-      .split("-")
-      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-      .join(" ")
-  );
+  if (Object.hasOwn(CREATOR_LABELS, key)) return CREATOR_LABELS[key]!;
+  return key
+    .split("-")
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
 }
 
 export function modelNameForCreator(name: string, creator: string): string {

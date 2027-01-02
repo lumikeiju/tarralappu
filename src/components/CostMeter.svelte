@@ -1,6 +1,5 @@
 <script lang="ts">
-    import { getSessionCostTotal } from "../lib/state/board.svelte";
-    import { boardState } from "../lib/state/board.svelte";
+    import { boardState, getSessionCostTotal } from "../lib/state/board.svelte";
     import { formatUsd } from "../lib/openrouter/cost";
 
     const cap = $derived(boardState.board?.settings.sessionCostCapUsd ?? null);
@@ -11,13 +10,14 @@
             boardState.sketches.some((sketch) => sketch.costUnreported)
     );
     const pct = $derived(
-        cap !== null && cap > 0 ? Math.min(1, total / cap) * 100 : 0
+        cap === null ? 0 : cap === 0 ? 100 : Math.min(1, total / cap) * 100
     );
     const nearCap = $derived(cap !== null && pct >= 80);
 </script>
 
 <div
     class="cost-meter"
+    role="group"
     aria-label="Session cost"
     title="Includes retained sketches and Random text. Deleting a sketch removes its image-generation charges; Random costs remain."
 >

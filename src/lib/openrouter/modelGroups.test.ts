@@ -6,7 +6,8 @@ import {
   isSelectedModelOption,
   modelNameForCreator
 } from "./modelGroups";
-import { resolveCapabilities } from "./capabilities";
+import { resolveCapabilities, resolveAllCapabilities } from "./capabilities";
+import type { RawModel, ImageModelDiscoveryEntry } from "./types";
 
 function model(id: string, name: string) {
   return resolveCapabilities(
@@ -22,6 +23,71 @@ function model(id: string, name: string) {
     undefined
   );
 }
+
+test("partial catalog failures leave usable and unique picker choices", () => {
+  const item = {
+    id: "constructor/painter",
+    name: "Painter",
+    architecture: { input_modalities: ["image"], output_modalities: ["image"] }
+  };
+  // Public API JSON can be incomplete or have a different shape from its declaration.
+  const catalog = [
+    null,
+    {},
+    { ...item, name: {} },
+    { ...item, architecture: { output_modalities: "image" } },
+    item,
+    { ...item, name: "Duplicate" },
+    { ...item, id: "openai/other" }
+  ] as unknown as RawModel[];
+  const models = resolveAllCapabilities(catalog, []);
+  expect(models.map((entry) => entry.name)).toEqual(["Painter", "Painter"]);
+  expect(models[0]).toMatchObject({
+    estimated: true,
+    pricing: {},
+    maxInputImages: 1
+  });
+  expect(groupModelsByCreator(models).map((group) => group.label)).toEqual([
+    "Constructor",
+    "OpenAI"
+  ]);
+  expect(() => resolveAllCapabilities({} as RawModel[], [])).toThrow(
+    "invalid model catalog"
+  );
+});
+
+test("malformed discovery descriptors cannot add unsupported options or duplicate picker keys", () => {
+  const item = {
+    id: "test/model",
+    name: "Fixture",
+    pricing: {},
+    architecture: { input_modalities: ["image"], output_modalities: ["image"] }
+  };
+  const discovery = [
+    null,
+    {
+      id: item.id,
+      supports_streaming: "false",
+      supported_parameters: {
+        output_format: {
+          type: "enum",
+          values: ["jpeg", "jpeg", 1, "", "png"]
+        },
+        n: { type: "range", min: 1, max: 1.5 },
+        input_references: { type: "range", min: 5, max: 1 },
+        output_compression: { type: "range", min: "0", max: 99 }
+      }
+    }
+  ] as unknown as ImageModelDiscoveryEntry[];
+  expect(resolveAllCapabilities([item], discovery)[0]).toMatchObject({
+    outputFormats: ["jpeg", "png"],
+    maxOutputs: 1,
+    minInputImages: 0,
+    maxInputImages: 0,
+    outputCompression: null,
+    supportsStreaming: false
+  });
+});
 
 test("model names omit only the exact creator heading", () => {
   expect(modelNameForCreator("Google: Nano Banana", "Google")).toBe(

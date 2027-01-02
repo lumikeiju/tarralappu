@@ -1,19 +1,15 @@
 <script lang="ts">
-    import type { Sketch, Chain } from "../lib/db/schema";
+    import type { Sketch } from "../lib/db/schema";
     import { tick } from "svelte";
     import { elidedRequestJson } from "../lib/openrouter/compose";
-    import {
-        retrySketch,
-        type ForkCount,
-        forkInitialDrafts,
-        forkReroll,
-        forkRefinementDrafts
-    } from "../lib/state/board.svelte";
+    import { forkSketch } from "../lib/state/board.svelte";
+    import type { ForkCount, ForkKind } from "../lib/state/drafts";
 
     const {
         sketch,
-        chain,
         busy = false,
+        onRetry,
+        canGenerate,
         pendingTrash,
         pendingTrashCount,
         onTrashClick,
@@ -21,8 +17,9 @@
         onTrashCancel
     }: {
         sketch: Sketch;
-        chain: Chain;
         busy?: boolean;
+        onRetry: () => Promise<void>;
+        canGenerate: boolean;
         pendingTrash: boolean;
         pendingTrashCount: number;
         onTrashClick: () => void;
@@ -86,58 +83,26 @@
             sketch.parentSketchId === null
     );
 
-    async function handleReroll() {
+    async function createForks(kind: ForkKind) {
+        const label =
+            kind === "initial"
+                ? "initial-run"
+                : kind === "reroll"
+                  ? "re-run"
+                  : "refinement";
+        if (forksCreating || busy) return;
         forksCreating = true;
-        forkStatus = "Creating re-run forks…";
+        forkStatus = `Creating ${label} forks…`;
         forkError = "";
         try {
-            await forkReroll(sketch.id, Number(forkCount) as ForkCount);
-            forkStatus = `Created ${forkCount} re-run ${forkCount === "1" ? "fork" : "forks"}.`;
+            await forkSketch(sketch.id, kind, Number(forkCount) as ForkCount);
+            forkStatus = `Created ${forkCount} ${label} ${forkCount === "1" ? "fork" : "forks"}.`;
         } catch (error) {
             forkStatus = "";
             forkError =
                 error instanceof Error
                     ? error.message
-                    : "Could not create the re-run fork.";
-        } finally {
-            forksCreating = false;
-        }
-    }
-
-    async function handleRefinementForks() {
-        forksCreating = true;
-        forkStatus = "Creating refinement forks…";
-        forkError = "";
-        try {
-            await forkRefinementDrafts(
-                sketch.id,
-                Number(forkCount) as ForkCount
-            );
-            forkStatus = `Created ${forkCount} refinement ${forkCount === "1" ? "fork" : "forks"}.`;
-        } catch (error) {
-            forkStatus = "";
-            forkError =
-                error instanceof Error
-                    ? error.message
-                    : "Could not create refinement forks.";
-        } finally {
-            forksCreating = false;
-        }
-    }
-
-    async function handleInitialForks() {
-        forksCreating = true;
-        forkStatus = "Creating initial-run forks…";
-        forkError = "";
-        try {
-            await forkInitialDrafts(sketch.id, Number(forkCount) as ForkCount);
-            forkStatus = `Created ${forkCount} initial-run ${forkCount === "1" ? "fork" : "forks"}.`;
-        } catch (error) {
-            forkStatus = "";
-            forkError =
-                error instanceof Error
-                    ? error.message
-                    : "Could not create initial-run forks.";
+                    : "Could not create forks.";
         } finally {
             forksCreating = false;
         }
@@ -163,8 +128,8 @@
     {#if sketch.status === "error"}
         <button
             class="btn-ghost retry-btn"
-            onclick={() => retrySketch(sketch.id)}
-            disabled={busy}
+            onclick={onRetry}
+            disabled={!canGenerate}
             title="Retry"
         >
             Retry
@@ -199,7 +164,7 @@
             {#if canForkInitialRuns}
                 <button
                     class="btn-icon action-btn"
-                    onclick={handleInitialForks}
+                    onclick={() => createForks("initial")}
                     disabled={forksCreating || busy}
                     aria-label="Create {forkCount} initial-run {forkCount ===
                     '1'
@@ -221,7 +186,7 @@
             {:else if sketch.status === "done"}
                 <button
                     class="btn-icon action-btn"
-                    onclick={handleReroll}
+                    onclick={() => createForks("reroll")}
                     disabled={forksCreating || busy}
                     aria-label="Create {forkCount} re-run {forkCount === '1'
                         ? 'fork'
@@ -241,7 +206,7 @@
             {#if canForkRefinements}
                 <button
                     class="btn-icon action-btn"
-                    onclick={handleRefinementForks}
+                    onclick={() => createForks("refinement")}
                     disabled={forksCreating || busy}
                     aria-label="Create {forkCount} refinement {forkCount === '1'
                         ? 'fork'
@@ -265,6 +230,7 @@
     {#if !pendingTrash}
         <button
             class="btn-icon trash-btn"
+            id="trash-{sketch.id}"
             bind:this={trashBtn}
             onclick={requestTrash}
             disabled={busy}
@@ -328,6 +294,11 @@
         align-items: center;
         gap: 4px;
         flex-wrap: wrap;
+    }
+    .card-actions button,
+    .card-actions select {
+        min-width: 24px;
+        min-height: 24px;
     }
     .trash-btn {
         color: var(--clr-danger);

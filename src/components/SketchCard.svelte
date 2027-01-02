@@ -2,10 +2,12 @@
     import type { Sketch, Chain } from "../lib/db/schema";
     import {
         boardState,
+        observedGenerations,
         streamingPreviews,
         updateSketch,
         submitSketch,
         capabilitiesFor,
+        getSketchById,
         loadImageEndpoints,
         generateRandomSketchPrompt,
         getSessionBudgetUsed,
@@ -28,6 +30,7 @@
     import ImageAdvancedControls from "./ImageAdvancedControls.svelte";
     import SketchReferences from "./SketchReferences.svelte";
     import { onDestroy, tick, untrack } from "svelte";
+    import { noteRotation } from "../lib/util/id";
 
     const {
         sketch,
@@ -51,8 +54,9 @@
     const isRoot = $derived(sketch.parentSketchId === null);
     const isRefinement = $derived(!isRoot);
     const parentImageIds = $derived(
-        boardState.sketches.find((s) => s.id === sketch.parentSketchId)
-            ?.resultImageIds ?? []
+        sketch.parentSketchId
+            ? (getSketchById(sketch.parentSketchId)?.resultImageIds ?? [])
+            : []
     );
     const inputSelection = $derived.by(() => {
         try {
@@ -119,6 +123,7 @@
         if (
             !Number.isFinite(width) ||
             !Number.isFinite(height) ||
+            width <= 0 ||
             height <= 0
         ) {
             return { width: 1024, height: 1024 };
@@ -141,7 +146,7 @@
     );
 
     // Prompt editing (draft cards only)
-    let localPrompt = $state("");
+    let updatingReferences = $state(false);
     let randomizing = $state(false);
     let randomStatus = $state("");
     let randomError = $state("");
@@ -156,27 +161,18 @@
     const randomCapReached = $derived(
         sessionCap !== null && getSessionBudgetUsed() >= sessionCap
     );
-    $effect(() => {
-        localPrompt = sketch.prompt;
-    });
+    function saveEdit(updates: Partial<Sketch>) {
+        generateError = "";
+        void updateSketch(sketch.id, updates).catch((error: unknown) => {
+            generateError = `Could not save changes. ${humanizeError(error)}`;
+        });
+    }
 
-    let debounceTimer: ReturnType<typeof setTimeout>;
-    function onPromptInput() {
+    function onPromptInput(prompt: string) {
         randomStatus = "";
         randomError = "";
         randomErrorRaw = null;
-        generateError = "";
-        clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-            void flushPrompt().catch((cause: unknown) => {
-                generateError = humanizeError(cause);
-            });
-        }, 300);
-    }
-
-    async function flushPrompt() {
-        clearTimeout(debounceTimer);
-        await updateSketch(sketch.id, { prompt: localPrompt });
+        saveEdit({ prompt });
     }
 
     async function randomizePrompt() {
@@ -187,11 +183,10 @@
         generateError = "";
         randomizing = true;
         randomController = new AbortController();
-        clearTimeout(debounceTimer);
         await tick();
         cancelRandomButton?.focus();
         try {
-            await flushPrompt();
+            await updateSketch(sketch.id, { prompt: sketch.prompt });
             const result = await generateRandomSketchPrompt(sketch.id, {
                 signal: randomController.signal
             });
@@ -224,24 +219,24 @@
     }
 
     async function generate() {
-        if (randomizing) return;
+        if (!canGenerate) return;
         generateError = "";
         try {
-            await flushPrompt();
-            submitSketch(sketch.id);
+            await submitSketch(sketch.id);
         } catch (cause) {
-            generateError =
-                cause instanceof Error ? cause.message : String(cause);
+            generateError = humanizeError(cause);
         }
     }
+
     onDestroy(() => {
         destroyed = true;
-        clearTimeout(debounceTimer);
         randomController?.abort();
     });
 
     const canGenerate = $derived(
-        localPrompt.trim().length > 0 &&
+        sketch.prompt.trim().length > 0 &&
+            !updatingReferences &&
+            !isPendingTrash &&
             !randomizing &&
             (sketch.status === "draft" || sketch.status === "error") &&
             !!caps &&
@@ -251,15 +246,6 @@
                     !caps.advanced.pending &&
                     !caps.advanced.error))
     );
-
-    // Deterministic note rotation from sketch id (stable, no Math.random)
-    function noteRotation(id: string): number {
-        let h = 5381;
-        for (let i = 0; i < id.length; i++) {
-            h = (((h << 5) + h) ^ id.charCodeAt(i)) >>> 0;
-        }
-        return ((h % 15) - 7) * 0.14; // range ≈ [-0.98, 0.98] deg
-    }
 
     // Convert "16:9" → "16 / 9" for CSS aspect-ratio
     function arCss(ar: string): string {
@@ -286,7 +272,11 @@
             <span class="order-badge" aria-hidden="true">
                 #{sketch.order + 1}
             </span>
-            {#if sketch.status === "queued"}
+            {#if observedGenerations[sketch.id]}
+                <span class="status-badge status-queued">
+                    Waiting for another tab
+                </span>
+            {:else if sketch.status === "queued"}
                 <span class="status-badge status-queued">
                     <span class="status-dot" aria-hidden="true"></span>Queued
                 </span>
@@ -338,6 +328,7 @@
                     randomTextGeneration.inProgress ||
                     !auth.apiKey ||
                     isPendingTrash ||
+                    updatingReferences ||
                     randomCapReached}
             >
                 Random
@@ -356,8 +347,8 @@
         </div>
         <textarea
             id="prompt-{sketch.id}"
-            bind:value={localPrompt}
-            oninput={onPromptInput}
+            value={sketch.prompt}
+            oninput={(event) => onPromptInput(event.currentTarget.value)}
             rows={3}
             disabled={randomizing}
             placeholder={isRefinement
@@ -399,7 +390,12 @@
             </details>
         {/if}
 
-        <SketchReferences {sketch} capabilities={caps} {parentImageIds} />
+        <SketchReferences
+            {sketch}
+            capabilities={caps}
+            {parentImageIds}
+            bind:busy={updatingReferences}
+        />
         {#if inputSelection.error}<p class="error-msg" role="alert">
                 {inputSelection.error}
             </p>{/if}
@@ -411,8 +407,7 @@
             {hasLayoutRef}
             {isRefinement}
             {parentImageCount}
-            onChange={(flags) =>
-                void updateSketch(sketch.id, { attach: flags })}
+            onChange={(attach) => saveEdit({ attach })}
         />
         <ImageAdvancedControls
             {sketch}
@@ -432,7 +427,7 @@
             outputCompression={sketch.outputCompression ?? null}
             seed={sketch.seed ?? null}
             capabilities={caps}
-            onChange={(updates) => void updateSketch(sketch.id, updates)}
+            onChange={saveEdit}
         />
         <button
             class="btn-primary generate-btn"
@@ -619,8 +614,9 @@
 
     <CardActions
         {sketch}
-        {chain}
-        busy={randomizing}
+        busy={randomizing || updatingReferences}
+        onRetry={generate}
+        {canGenerate}
         pendingTrash={isPendingTrash}
         {pendingTrashCount}
         onTrashClick={() => onTrashClick(sketch.order)}

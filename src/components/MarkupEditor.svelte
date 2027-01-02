@@ -3,9 +3,10 @@
     import {
         getDisplayImage,
         createObjectUrl,
-        revokeObjectUrl
+        revokeObjectUrl,
+        watchImageDescription
     } from "../lib/db/images";
-    import { canvasBlob } from "../lib/db/media";
+    import { canvasBlob, MAX_CANVAS_PIXELS } from "../lib/db/media";
     import { attachMarkup, clearMarkup } from "../lib/state/board.svelte";
     import MediaPreview from "./MediaPreview.svelte";
 
@@ -16,7 +17,10 @@
         width: number;
         height: number;
     }
-    const { sketch }: { sketch: Sketch } = $props();
+    let {
+        sketch,
+        busy = $bindable(false)
+    }: { sketch: Sketch; busy?: boolean } = $props();
     let base = $state<StoredImage | null>(null);
     let baseUrl = $state("");
     let shapes = $state<Shape[]>([]);
@@ -25,7 +29,6 @@
     let canvas = $state<HTMLCanvasElement>();
     let error = $state("");
     let status = $state("");
-    let busy = $state(false);
 
     const copy = (items: Shape[]) => items.map((shape) => ({ ...shape }));
     function change(next: Shape[]) {
@@ -58,12 +61,14 @@
     $effect(() => {
         const id = sketch.editSourceImageId;
         let cancelled = false;
+        let stopWatching: (() => void) | undefined;
         let url = "";
         base = null;
         shapes = [];
         undo = [];
         redo = [];
         error = "";
+        status = "";
         if (id)
             void getDisplayImage(id)
                 .then((image) => {
@@ -76,7 +81,18 @@
                         throw new Error(
                             "Convert this source to raster PNG before annotating."
                         );
+                    if (
+                        !image.width ||
+                        !image.height ||
+                        image.width * image.height > MAX_CANVAS_PIXELS
+                    )
+                        throw new Error(
+                            "Markup and its base may contain at most 16,777,216 pixels."
+                        );
                     base = image;
+                    stopWatching = watchImageDescription(id, (value) => {
+                        if (base) base.description = value || undefined;
+                    });
                     url = createObjectUrl(image.blob);
                     baseUrl = url;
                 })
@@ -89,6 +105,7 @@
                 });
         return () => {
             cancelled = true;
+            stopWatching?.();
             if (url) revokeObjectUrl(url);
         };
     });
@@ -346,7 +363,7 @@
     }
     .annotation-preview img {
         display: block;
-        max-width: 100%;
+        width: 100%;
         height: auto;
     }
     canvas {

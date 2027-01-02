@@ -1,53 +1,48 @@
 import {
-  getBoard,
+  loadBoard,
   patchBoard,
-  saveBoard,
-  getChainsForBoard,
-  saveChain,
-  deleteChain,
-  getSketchesForChain,
-  saveSketch,
-  deleteSketch
+  patchPromptNote,
+  saveChainCap
 } from "../db/repo";
 import {
-  decrementRefCountAndMaybeDelete,
-  storeImageBlob,
+  appendRefinement,
+  deleteSketchesFrom,
+  insertRows,
+  isInFlight,
+  patchSketch,
+  recoverSketch,
+  type NewRow,
+  type SketchPatch
+} from "../db/sketches";
+import {
+  prepareStoredImage,
   getDisplayImage,
   validateImageFile,
   blobToBase64,
   writeGlobalReference,
   type GlobalReferenceSlot
 } from "../db/images";
-import {
-  DEFAULT_BOARD_ID,
-  DEFAULT_PINNED_MODEL_IDS,
-  defaultBoardSettings,
-  getDB
-} from "../db/schema";
+import { DEFAULT_BOARD_ID } from "../db/schema";
 import type {
   Board,
   Chain,
   Sketch,
   BoardSettings,
-  AttachFlags,
   ID,
   PromptNote,
-  SketchStatus,
+  StoredImage,
   SketchRequestSnapshot
 } from "../db/schema";
 import { newId } from "../util/id";
-import {
-  listImageModels,
-  listImageModelCapabilities
-} from "../openrouter/client";
 import {
   resolveAllCapabilities,
   resolveCapabilities,
   advancedCapabilities,
   isGptImage26
 } from "../openrouter/capabilities";
-import type { ModelCapabilities } from "../openrouter/types";
 import {
+  listImageModels,
+  listImageModelCapabilities,
   chatCompletion,
   chatCompletionStream,
   imageGeneration,
@@ -60,13 +55,16 @@ import {
   listImageModelEndpoints
 } from "../openrouter/client";
 import type {
+  ModelCapabilities,
   CompletionResponse,
   CompletionUsage,
-  ImageGenerationRequest
+  CompletionImageItem
 } from "../openrouter/types";
-import { composeRequest } from "../openrouter/compose";
+import { composeRequest, type RequestContext } from "../openrouter/compose";
+import { copyOutputSettings } from "../openrouter/options";
 import {
   addKnownCost,
+  checkBudget,
   estimateCost,
   parseCostFromUsage
 } from "../openrouter/cost";
@@ -80,12 +78,15 @@ import {
   completedPromptBoardEntry
 } from "../openrouter/randomPrompt";
 import {
-  copyGenerationSettings,
-  copyRefinementSettings,
-  ownedInputImages
-} from "../openrouter/options";
+  rootRow,
+  refinementDraft,
+  forkRows,
+  type ForkCount,
+  type ForkKind
+} from "./drafts";
 import { embeddedImageBlob, rasterizeImage, validateMarkup } from "../db/media";
 import { Queue } from "../queue/queue";
+import { withGenerationLock } from "../queue/generationLock";
 import { settings, auth } from "./settings.svelte";
 
 // ── Reactive state ──────────────────────────────────────────────────────────
@@ -122,7 +123,7 @@ export function loadImageEndpoints(
     try {
       const response = await listImageModelEndpoints(modelId);
       const endpoint = response.endpoints.find(
-        (item) => item.provider_slug === "openai"
+        (item) => item?.provider_slug === "openai"
       );
       if (!endpoint)
         throw new Error("No eligible OpenAI image endpoint is available.");
@@ -165,18 +166,30 @@ export function loadImageEndpoints(
 
 // ── Derived ─────────────────────────────────────────────────────────────────
 
+// Share indexes across mounted rows. Editing one prompt should not require
+// every card to walk the entire board to find its parent or cost total.
+const sketchesByChain = $derived.by(() => {
+  const rows = Map.groupBy(boardState.sketches, (sketch) => sketch.chainId);
+  for (const row of rows.values()) row.sort((a, b) => a.order - b.order);
+  return rows;
+});
+const sketchesById = $derived(
+  new Map(boardState.sketches.map((sketch) => [sketch.id, sketch]))
+);
+const modelsById = $derived(
+  new Map(boardState.availableModels.map((model) => [model.id, model]))
+);
+
 export function getChainsOrdered(): Chain[] {
   return [...boardState.chains].sort((a, b) => a.order - b.order);
 }
 
 export function sketchesForChain(chainId: ID): Sketch[] {
-  return boardState.sketches
-    .filter((s) => s.chainId === chainId)
-    .sort((a, b) => a.order - b.order);
+  return sketchesByChain.get(chainId) ?? [];
 }
 
 export function getSketchById(id: ID): Sketch | undefined {
-  return boardState.sketches.find((s) => s.id === id);
+  return sketchesById.get(id);
 }
 
 export function getChainById(id: ID): Chain | undefined {
@@ -186,35 +199,40 @@ export function getChainById(id: ID): Chain | undefined {
 export function capabilitiesFor(
   modelId: string
 ): ModelCapabilities | undefined {
-  return boardState.availableModels.find((m) => m.id === modelId);
+  return modelsById.get(modelId);
 }
 
-export function getSessionCostTotal(): number {
-  return (
-    (boardState.board?.styleGuideCostUsd ?? 0) +
+const sessionCostTotal = $derived(
+  (boardState.board?.styleGuideCostUsd ?? 0) +
     (boardState.board?.randomPromptCostUsd ?? 0) +
     boardState.sketches.reduce((sum, s) => sum + (s.costActualUsd ?? 0), 0)
-  );
+);
+const sessionBudgetUsed = $derived(
+  sessionCostTotal +
+    Object.values(costReservations).reduce((sum, cost) => sum + cost, 0)
+);
+
+export function getSessionCostTotal(): number {
+  return sessionCostTotal;
 }
 
 export function getSessionBudgetUsed(): number {
-  return (
-    getSessionCostTotal() +
-    Object.values(costReservations).reduce((sum, cost) => sum + cost, 0)
-  );
+  return sessionBudgetUsed;
 }
 
 export function chainCostTotal(chainId: ID): number {
-  return boardState.sketches
-    .filter((s) => s.chainId === chainId)
-    .reduce((sum, s) => sum + (s.costActualUsd ?? 0), 0);
+  return sketchesForChain(chainId).reduce(
+    (sum, s) => sum + (s.costActualUsd ?? 0),
+    0
+  );
 }
 
 // ── Queue ────────────────────────────────────────────────────────────────────
 
-const queue = new Queue(settings.concurrency, () => {
-  // reactive update trigger — queue state changed
-});
+const queue = new Queue(settings.concurrency);
+const deletingSketches = new Set<ID>();
+const ownedGenerations = new Set<ID>();
+export const observedGenerations = $state<Record<ID, boolean>>({});
 
 $effect.root(() => {
   $effect(() => {
@@ -225,55 +243,37 @@ $effect.root(() => {
 // ── Init ─────────────────────────────────────────────────────────────────────
 
 export async function initBoard(): Promise<void> {
-  // Load or create the single board
-  let board = await getBoard(DEFAULT_BOARD_ID);
-  if (!board) {
-    board = {
-      id: DEFAULT_BOARD_ID,
-      name: "Board",
-      createdAt: Date.now(),
-      settings: defaultBoardSettings()
-    };
-    await saveBoard(board);
-  } else if (!board.settings.defaultModelPinsApplied) {
-    board.settings.pinnedModelIds = [
-      ...new Set([
-        ...(board.settings.pinnedModelIds ?? []),
-        ...DEFAULT_PINNED_MODEL_IDS
-      ])
-    ];
-    board.settings.defaultModelPinsApplied = true;
-    await saveBoard(board);
+  Object.assign(boardState, await loadBoard());
+  for (const sketch of boardState.sketches) {
+    if (isInFlight(sketch)) void observeGeneration(sketch);
   }
-  boardState.board = board;
-
-  // Load chains + sketches
-  const chains = await getChainsForBoard(DEFAULT_BOARD_ID);
-  const allSketches: Sketch[] = [];
-  for (const chain of chains) {
-    const sketches = await getSketchesForChain(chain.id);
-    allSketches.push(...sketches);
-  }
-  boardState.chains = chains;
-  boardState.sketches = allSketches;
-
-  const interrupted = allSketches.filter(
-    (sketch) => sketch.status === "queued" || sketch.status === "generating"
-  );
-  for (const sketch of interrupted) {
-    const mayHaveUnreportedCost = sketch.status === "generating";
-    Object.assign(sketch, {
-      status: "error",
-      error:
-        "Interrupted — the page was closed or reloaded before generation finished.",
-      errorRaw: null,
-      ...(mayHaveUnreportedCost ? { costUnreported: true } : {})
-    });
-  }
-  await Promise.all(interrupted.map(saveSketch));
 
   // Load models in background (no key needed)
   void loadAvailableModels();
+}
+
+/** Wait outside the IndexedDB transaction so a job running in another tab
+ * can keep saving its results. A browser close releases its lock, too. */
+async function observeGeneration(
+  sketch: Sketch,
+  interruptedMessage?: string
+): Promise<void> {
+  const { id } = sketch;
+  observedGenerations[id] = true;
+  try {
+    await withGenerationLock(id, "observe", async () => {
+      const latest = await recoverSketch(id, interruptedMessage);
+      const index = boardState.sketches.findIndex((s) => s.id === id);
+      if (index < 0) return;
+      if (latest) boardState.sketches[index] = latest;
+      else removeFromBoard(sketch.chainId, sketch.order);
+    });
+  } catch (error) {
+    sketch.status = "error";
+    sketch.error = `Could not restore this sketch. Reload the board. ${humanizeError(error)}`;
+  } finally {
+    delete observedGenerations[id];
+  }
 }
 
 export async function loadAvailableModels(): Promise<void> {
@@ -288,8 +288,8 @@ export async function loadAvailableModels(): Promise<void> {
       listImageModelCapabilities().catch(() => ({ data: [] }))
     ]);
     boardState.availableModels = resolveAllCapabilities(
-      res.data,
-      discovery.data
+      res?.data,
+      discovery?.data ?? []
     );
     endpointLoads.clear();
   } catch (e) {
@@ -301,17 +301,29 @@ export async function loadAvailableModels(): Promise<void> {
 
 // ── Board settings mutations ─────────────────────────────────────────────────
 
-export async function updateBoardSettings(
-  updates: Partial<Omit<BoardSettings, GlobalReferenceSlot>>
-): Promise<void> {
+export async function updateStyleDoc(styleDoc: string): Promise<void> {
   if (!boardState.board) return;
-  Object.assign(boardState.board.settings, updates);
-  await persistBoardSettings(updates);
+  boardState.board.settings.styleDoc = styleDoc;
+  await persistBoardSettings({ styleDoc });
+}
+
+export async function updateSessionCap(cap: number | null): Promise<void> {
+  const board = boardState.board;
+  if (!board) return;
+  const previous = board.settings.sessionCostCapUsd;
+  board.settings.sessionCostCapUsd = cap;
+  try {
+    await persistBoardSettings({ sessionCostCapUsd: cap });
+  } catch (error) {
+    if (board.settings.sessionCostCapUsd === cap)
+      board.settings.sessionCostCapUsd = previous;
+    throw error;
+  }
 }
 
 function persistBoardSettings(updates: Partial<BoardSettings>): Promise<void> {
   return patchBoard(DEFAULT_BOARD_ID, {
-    settings: JSON.parse(JSON.stringify(updates))
+    settings: $state.snapshot(updates)
   });
 }
 
@@ -335,9 +347,19 @@ async function resolveAttemptCost(
   signal?: AbortSignal
 ): Promise<number | null> {
   const cost = parseCostFromUsage(usage);
-  return cost === null && generationId
+  return cost === null && generationId && apiKey === auth.apiKey
     ? fetchGenerationCost(generationId, apiKey, signal)
     : cost;
+}
+
+function hasAttemptDetails(
+  error: unknown
+): error is ImageResponseError | OpenRouterApiError {
+  return (
+    error instanceof ImageResponseError ||
+    (error instanceof OpenRouterApiError &&
+      (error.inBand || !!error.generationId || !!error.usage))
+  );
 }
 
 async function generateRandomText(
@@ -358,9 +380,7 @@ async function generateRandomText(
     throw new Error("The prompt note no longer exists.");
   }
   const targetSketch =
-    target.kind === "sketch"
-      ? boardState.sketches.find((sketch) => sketch.id === target.sketchId)
-      : undefined;
+    target.kind === "sketch" ? getSketchById(target.sketchId) : undefined;
   if (
     target.kind === "sketch" &&
     (!targetSketch ||
@@ -372,12 +392,12 @@ async function generateRandomText(
   if (randomTextGeneration.inProgress)
     throw new Error("Another Random text request is already running.");
   options.signal?.throwIfAborted();
-  const cap = board.settings.sessionCostCapUsd;
-  if (cap !== null && getSessionBudgetUsed() >= cap) {
-    throw new Error(
-      "The session cap is reached, including in-flight estimates. Increase it before using Random."
-    );
-  }
+  checkBudget(
+    "Session",
+    board.settings.sessionCostCapUsd,
+    getSessionBudgetUsed(),
+    null
+  );
   const costKey =
     target.kind === "styleGuide" ? "styleGuideCostUsd" : "randomPromptCostUsd";
   const unknownCostKey =
@@ -422,7 +442,7 @@ async function generateRandomText(
       const styleDoc = completedStyleGuide(response);
       const previous = board.settings.styleDoc;
       try {
-        await updateBoardSettings({ styleDoc });
+        await updateStyleDoc(styleDoc);
       } catch (error) {
         if (board.settings.styleDoc === styleDoc) {
           board.settings.styleDoc = previous;
@@ -431,9 +451,7 @@ async function generateRandomText(
       }
     } else if (target.kind === "sketch") {
       const prompt = completedRandomPrompt(response);
-      const sketch = boardState.sketches.find(
-        (sketch) => sketch.id === target.sketchId
-      );
+      const sketch = getSketchById(target.sketchId);
       if (
         !sketch ||
         (sketch.status !== "draft" && sketch.status !== "error") ||
@@ -478,7 +496,7 @@ async function generateRandomText(
     }
     return { costUsd };
   } catch (error) {
-    if (!costRecorded && error instanceof OpenRouterApiError && error.inBand) {
+    if (!costRecorded && hasAttemptDetails(error)) {
       await recordRandomCost(
         { id: error.generationId, usage: error.usage },
         board,
@@ -523,12 +541,21 @@ export function generateRandomSketchPrompt(
 // ── Prompt board (scratchpad notes) ──────────────────────────────────────────
 
 /** Add a new blank prompt note to the Prompt Board shelf. */
-export async function addPromptNote(): Promise<void> {
+export async function addPromptNote(): Promise<ID> {
   const board = boardState.board;
-  if (!board) return;
+  if (!board) throw new Error("The board is not loaded.");
   if (!board.settings.promptNotes) board.settings.promptNotes = [];
-  board.settings.promptNotes.push({ id: newId(), name: "", text: "" });
-  await persistBoardSettings({ promptNotes: board.settings.promptNotes });
+  const id = newId();
+  board.settings.promptNotes.push({ id, name: "", text: "" });
+  try {
+    await persistBoardSettings({ promptNotes: board.settings.promptNotes });
+    return id;
+  } catch (error) {
+    board.settings.promptNotes = board.settings.promptNotes.filter(
+      (note) => note.id !== id
+    );
+    throw error;
+  }
 }
 
 export async function updatePromptNote(
@@ -540,16 +567,22 @@ export async function updatePromptNote(
   const note = board.settings.promptNotes?.find((n) => n.id === id);
   if (!note) return;
   Object.assign(note, updates);
-  await persistBoardSettings({ promptNotes: board.settings.promptNotes });
+  await patchPromptNote(board.id, id, updates);
 }
 
 export async function removePromptNote(id: ID): Promise<void> {
   const board = boardState.board;
   if (!board) return;
-  board.settings.promptNotes = (board.settings.promptNotes ?? []).filter(
-    (n) => n.id !== id
-  );
-  await persistBoardSettings({ promptNotes: board.settings.promptNotes });
+  const notes = board.settings.promptNotes;
+  const index = notes?.findIndex((note) => note.id === id) ?? -1;
+  if (index === -1) return;
+  const [removed] = notes.splice(index, 1);
+  try {
+    await persistBoardSettings({ promptNotes: notes });
+  } catch (error) {
+    notes.splice(index, 0, removed);
+    throw error;
+  }
 }
 
 export async function togglePinnedModel(modelId: string): Promise<void> {
@@ -559,153 +592,82 @@ export async function togglePinnedModel(modelId: string): Promise<void> {
   board.settings.pinnedModelIds = pinnedModelIds.includes(modelId)
     ? pinnedModelIds.filter((id) => id !== modelId)
     : [...pinnedModelIds, modelId];
-  await persistBoardSettings({ pinnedModelIds: board.settings.pinnedModelIds });
+  const updated = board.settings.pinnedModelIds;
+  try {
+    await persistBoardSettings({ pinnedModelIds: updated });
+  } catch (error) {
+    if (board.settings.pinnedModelIds === updated)
+      board.settings.pinnedModelIds = pinnedModelIds;
+    throw error;
+  }
 }
 
-/**
- * "Send to" a Prompt Board note: create one new chain + draft root sketch
- * per chosen model, all pre-filled with the same prompt text. Each sketch
- * lands as an editable DRAFT (per-chain aspect ratio/size/model still to be
- * confirmed) — the user must still click Generate on each card themselves.
- * Chains are created sequentially (not in parallel) so each one sees the
- * previous chain's `order` — see createChain().
- */
-export async function sendPromptToModels(
-  prompt: string,
-  modelIds: string[]
-): Promise<void> {
-  await sendPromptsToModels([prompt], modelIds);
+/** Publish the new rows to the UI only after the entire batch commits. */
+async function createRows(rows: NewRow[]): Promise<void> {
+  await insertRows(rows);
+  for (const row of rows) {
+    boardState.chains.push(row.chain);
+    boardState.sketches.push(...row.sketches);
+  }
 }
 
-/**
- * Create one draft for each prompt/model combination, preserving prompt and
- * model order so all selected prompts share the same model choices.
- */
 export async function sendPromptsToModels(
   prompts: string[],
   modelIds: string[]
 ): Promise<void> {
-  for (const prompt of prompts) {
-    for (const modelId of modelIds) {
-      const chain = await createChain(modelId);
-      await createRootSketch(chain.id, prompt, modelId);
-    }
+  const settings = boardState.board?.settings;
+  if (!settings) throw new Error("The board is not loaded.");
+  await createRows(
+    prompts.flatMap((prompt) =>
+      modelIds.map((modelId) => rootRow(prompt, modelId, settings))
+    )
+  );
+}
+
+export async function updateChainCap(
+  chainId: ID,
+  cap: number | null
+): Promise<void> {
+  const chain = getChainById(chainId);
+  if (!chain) return;
+  const previous = chain.chainCostCapUsd;
+  chain.chainCostCapUsd = cap;
+  try {
+    await saveChainCap(chain.id, cap);
+  } catch (error) {
+    if (chain.chainCostCapUsd === cap) chain.chainCostCapUsd = previous;
+    throw error;
   }
 }
 
-// ── Chain mutations ──────────────────────────────────────────────────────────
-
-export async function createChain(modelId: string): Promise<Chain> {
-  const maxOrder = boardState.chains.reduce((m, c) => Math.max(m, c.order), -1);
-  const chain: Chain = {
-    id: newId(),
-    boardId: DEFAULT_BOARD_ID,
-    order: maxOrder + 1,
-    modelId,
-    forkedFrom: null,
-    chainCostCapUsd: null,
-    createdAt: Date.now()
-  };
-  await saveChain(chain);
-  boardState.chains.push(chain);
-  return chain;
-}
-
-export async function updateChain(
-  chainId: ID,
-  updates: Partial<Chain>
-): Promise<void> {
-  const chain = boardState.chains.find((c) => c.id === chainId);
-  if (!chain) return;
-  Object.assign(chain, updates);
-  await saveChain(JSON.parse(JSON.stringify(chain)));
-}
-
-/** Create a root draft sketch in a chain. */
 export async function createRootSketch(
-  chainId: ID,
   prompt: string,
   modelId: string
 ): Promise<Sketch> {
-  const board = boardState.board;
-  const sketch: Sketch = {
-    id: newId(),
-    chainId,
-    parentSketchId: null,
-    order: 0,
-    modelId,
-    prompt,
-    attach: {
-      styleDoc: board?.settings.styleDoc ? true : false,
-      styleRef: board?.settings.styleRefImageId ? true : false,
-      layoutRef: board?.settings.layoutRefImageId ? true : false
-    },
-    aspectRatio: board?.settings.defaultAspectRatio ?? "1:1",
-    imageSize: board?.settings.defaultImageSize ?? "1K",
-    quality: null,
-    background: null,
-    outputCount: 1,
-    outputFormat: null,
-    outputCompression: null,
-    seed: null,
-    streamEnabled: false,
-    reasoningEffort: null,
-    imageOptions: {},
-    referenceImageIds: [],
-    editSourceImageId: null,
-    status: "draft",
-    error: null,
-    errorRaw: null,
-    costEstimateUsd: null,
-    costActualUsd: null,
-    resultImageIds: [],
-    requestSnapshot: null,
-    createdAt: Date.now()
-  };
-  await saveSketch(sketch);
-  boardState.sketches.push(sketch);
-  return sketch;
+  const settings = boardState.board?.settings;
+  if (!settings) throw new Error("The board is not loaded.");
+  const row = rootRow(prompt, modelId, settings);
+  await createRows([row]);
+  return row.sketches[0]!;
 }
 
 /** Create a refinement draft sketch at the end of a chain. */
 export async function createRefinementSketch(
   parentSketchId: ID
 ): Promise<Sketch> {
-  const parent = boardState.sketches.find((s) => s.id === parentSketchId);
+  const parent = getSketchById(parentSketchId);
   if (!parent) throw new Error("Parent sketch not found");
   if (parent.status !== "done") {
     throw new Error("Only completed sketches can be refined");
   }
-  const chain = boardState.chains.find((c) => c.id === parent.chainId);
+  const chain = getChainById(parent.chainId);
   if (!chain) throw new Error("Chain not found");
   const chainSketches = sketchesForChain(chain.id);
   if (chainSketches.at(-1)?.id !== parent.id) {
     throw new Error("Only the latest sketch in a chain can be refined");
   }
-  const sketch: Sketch = {
-    id: newId(),
-    chainId: parent.chainId,
-    parentSketchId,
-    order: parent.order + 1,
-    modelId: chain.modelId,
-    prompt: "",
-    // Refinements: all refs default OFF (already in conversation history)
-    attach: {
-      styleDoc: false,
-      styleRef: false,
-      layoutRef: false
-    },
-    ...copyRefinementSettings(parent),
-    status: "draft",
-    error: null,
-    errorRaw: null,
-    costEstimateUsd: null,
-    costActualUsd: null,
-    resultImageIds: [],
-    requestSnapshot: null,
-    createdAt: Date.now()
-  };
-  await persistSketchesWithImages([sketch]);
+  const sketch = refinementDraft(chain, parent);
+  await appendRefinement(sketch);
   boardState.sketches.push(sketch);
   return sketch;
 }
@@ -714,13 +676,26 @@ export async function createRefinementSketch(
 
 export async function updateSketch(
   sketchId: ID,
-  updates: Partial<Sketch>
+  updates: SketchPatch
 ): Promise<void> {
-  const sketch = boardState.sketches.find((s) => s.id === sketchId);
-  if (!sketch) return;
+  const sketch = getSketchById(sketchId);
+  if (!sketch) throw new Error("The sketch is no longer available.");
+  if (sketch.status === "done")
+    throw new Error("Completed sketches cannot be edited.");
   Object.assign(sketch, updates);
-  // JSON roundtrip strips Svelte 5 reactive proxies before IDB serialization
-  await saveSketch(JSON.parse(JSON.stringify(sketch)));
+  await patchSketch(
+    sketchId,
+    $state.snapshot(updates),
+    [],
+    ownedGenerations.has(sketchId) ? "generation" : "edit"
+  );
+}
+
+function editableSketch(id: ID): Sketch {
+  const sketch = getSketchById(id);
+  if (!sketch || (sketch.status !== "draft" && sketch.status !== "error"))
+    throw new Error("The sketch is no longer editable.");
+  return sketch;
 }
 
 type SketchReferenceUpdates = Partial<
@@ -734,38 +709,38 @@ type SketchReferenceUpdates = Partial<
   >
 >;
 
-export async function updateSketchReferences(
+async function updateSketchReferences(
   sketchId: ID,
-  updates: SketchReferenceUpdates
+  updates: SketchReferenceUpdates,
+  additions: StoredImage[] = []
 ): Promise<void> {
-  const sketch = getSketchById(sketchId);
-  if (!sketch) throw new Error("Sketch not found.");
-  const previous = {
-    referenceImageIds: sketch.referenceImageIds?.slice(),
-    editSourceImageId: sketch.editSourceImageId,
-    markup: sketch.markup ? { ...sketch.markup } : undefined,
-    outputFormat: sketch.outputFormat,
-    imageOptions: sketch.imageOptions ? { ...sketch.imageOptions } : undefined
-  };
-  try {
-    await updateSketch(sketchId, updates);
-  } catch (error) {
-    for (const key of [
-      "referenceImageIds",
-      "editSourceImageId",
-      "markup",
-      "outputFormat",
-      "imageOptions"
-    ] as const) {
-      if (
-        key in updates &&
-        JSON.stringify(sketch[key]) === JSON.stringify(updates[key])
-      ) {
-        Object.assign(sketch, { [key]: previous[key] });
-      }
-    }
-    throw error;
-  }
+  const sketch = editableSketch(sketchId);
+  await patchSketch(sketchId, $state.snapshot(updates), additions);
+  Object.assign(sketch, updates);
+}
+
+export async function reorderSketchReferences(
+  sketchId: ID,
+  referenceImageIds: ID[]
+): Promise<void> {
+  const previous = editableSketch(sketchId).referenceImageIds ?? [];
+  if (
+    previous.length !== referenceImageIds.length ||
+    !previous.every((id) => referenceImageIds.includes(id))
+  )
+    throw new Error("The reference list changed. Try moving the image again.");
+  await updateSketchReferences(sketchId, { referenceImageIds });
+}
+
+function sketchWithReferenceSpace(sketchId: ID): Sketch {
+  const sketch = editableSketch(sketchId);
+  const caps = capabilitiesFor(sketch.modelId);
+  if (
+    caps?.generationApi !== "images" ||
+    (sketch.referenceImageIds?.length ?? 0) >= caps.maxInputImages
+  )
+    throw new Error("The reference-image limit is reached.");
+  return sketch;
 }
 
 export async function addSketchReference(
@@ -773,29 +748,22 @@ export async function addSketchReference(
   blob: Blob,
   derivedFromImageId?: ID
 ): Promise<void> {
-  const sketch = getSketchById(sketchId);
-  if (!sketch) throw new Error("Sketch not found.");
+  sketchWithReferenceSpace(sketchId);
   if (blob instanceof File) {
     const error = validateImageFile(blob);
     if (error) throw new Error(error);
   }
-  if (
-    (sketch.referenceImageIds?.length ?? 0) >=
-    (capabilitiesFor(sketch.modelId)?.maxInputImages ?? 0)
-  ) {
-    throw new Error("The reference-image limit is reached.");
-  }
-  const image = await storeImageBlob(blob, "reference");
-  try {
-    if (derivedFromImageId) {
-      image.derivedFromImageId = derivedFromImageId;
-      await (await getDB()).put("images", image);
-    }
-    await updateSketchReferences(sketchId, {
+  const image = await prepareStoredImage(blob, "reference");
+  const sketch = sketchWithReferenceSpace(sketchId);
+  if (derivedFromImageId) image.derivedFromImageId = derivedFromImageId;
+  await updateSketchReferences(
+    sketchId,
+    {
       referenceImageIds: [...(sketch.referenceImageIds ?? []), image.id],
       ...(derivedFromImageId
         ? {
             editSourceImageId: image.id,
+            markup: undefined,
             outputFormat: "png",
             imageOptions: {
               ...sketch.imageOptions,
@@ -804,56 +772,41 @@ export async function addSketchReference(
             }
           }
         : {})
-    });
-  } catch (error) {
-    await decrementRefCountAndMaybeDelete([image.id]);
-    throw error;
-  }
+    },
+    [image]
+  );
 }
 
 export async function removeSketchReference(
   sketchId: ID,
   imageId: ID
 ): Promise<void> {
-  const sketch = getSketchById(sketchId);
-  if (!sketch) throw new Error("Sketch not found.");
+  const sketch = editableSketch(sketchId);
   if (!(sketch.referenceImageIds ?? []).includes(imageId))
     throw new Error("This reference is not attached to the sketch.");
   const wasEditSource = sketch.editSourceImageId === imageId;
-  const oldMarkup = wasEditSource ? sketch.markup : undefined;
   await updateSketchReferences(sketchId, {
     referenceImageIds: (sketch.referenceImageIds ?? []).filter(
       (id) => id !== imageId
     ),
     ...(wasEditSource ? { editSourceImageId: null, markup: undefined } : {})
   });
-  await decrementRefCountAndMaybeDelete([
-    imageId,
-    ...(oldMarkup ? [oldMarkup.imageId] : [])
-  ]);
 }
 
 export async function selectEditSource(
   sketchId: ID,
   imageId: ID | null
 ): Promise<void> {
-  const sketch = getSketchById(sketchId);
-  if (!sketch) throw new Error("Sketch not found.");
+  const sketch = editableSketch(sketchId);
   if (sketch.editSourceImageId === imageId) return;
-  const oldMarkup = sketch.markup;
   await updateSketchReferences(sketchId, {
     editSourceImageId: imageId,
     markup: undefined
   });
-  if (oldMarkup) await decrementRefCountAndMaybeDelete([oldMarkup.imageId]);
 }
 
 export async function clearMarkup(sketchId: ID): Promise<void> {
-  const sketch = getSketchById(sketchId);
-  if (!sketch) throw new Error("Sketch not found.");
-  const previous = sketch.markup;
   await updateSketchReferences(sketchId, { markup: undefined });
-  if (previous) await decrementRefCountAndMaybeDelete([previous.imageId]);
 }
 
 export async function attachMarkup(
@@ -861,26 +814,25 @@ export async function attachMarkup(
   baseImageId: ID,
   blob: Blob
 ): Promise<void> {
-  const sketch = getSketchById(sketchId);
-  if (!sketch) throw new Error("Sketch not found.");
+  const sketch = editableSketch(sketchId);
   if (!capabilitiesFor(sketch.modelId)?.advanced.markup)
     throw new Error(
       "OpenRouter has not confirmed markup support for this endpoint."
     );
   const base = await getDisplayImage(baseImageId);
   await validateMarkup(blob, base);
-  const markup = await storeImageBlob(blob, "markup");
-  const previous = sketch.markup;
-  try {
-    await updateSketchReferences(sketchId, {
-      editSourceImageId: baseImageId,
+  const markup = await prepareStoredImage(blob, "markup");
+  if (editableSketch(sketchId).editSourceImageId !== baseImageId)
+    throw new Error(
+      "The selected edit source changed. Select it again before adding markup."
+    );
+  await updateSketchReferences(
+    sketchId,
+    {
       markup: { imageId: markup.id, baseImageId }
-    });
-  } catch (error) {
-    await decrementRefCountAndMaybeDelete([markup.id]);
-    throw error;
-  }
-  if (previous) await decrementRefCountAndMaybeDelete([previous.imageId]);
+    },
+    [markup]
+  );
 }
 
 export async function extractRasterReference(
@@ -897,22 +849,68 @@ export async function extractRasterReference(
 
 // ── Submit ────────────────────────────────────────────────────────────────────
 
-export function submitSketch(sketchId: ID): void {
-  const sketch = boardState.sketches.find((s) => s.id === sketchId);
-  if (!sketch || (sketch.status !== "draft" && sketch.status !== "error"))
+export async function submitSketch(sketchId: ID): Promise<void> {
+  const sketch = getSketchById(sketchId);
+  const board = boardState.board;
+  if (
+    !board ||
+    !sketch ||
+    (sketch.status !== "draft" && sketch.status !== "error") ||
+    deletingSketches.has(sketchId)
+  )
     return;
+  if (!sketch.prompt.trim())
+    throw new Error("Enter a prompt before generating.");
+  if (!auth.apiKey)
+    throw new Error("Connect an OpenRouter API key before generating.");
 
-  void updateSketch(sketchId, {
-    status: "queued",
+  // A waiting job must never silently use replacement images, text, or credentials.
+  const { styleDoc, styleRefImageId, layoutRefImageId } = board.settings;
+  const boardSettings = { styleDoc, styleRefImageId, layoutRefImageId };
+  const keyRevision = auth.revision;
+  // Freeze the visible draft immediately, before acquiring the browser lock.
+  const queued = {
+    prompt: sketch.prompt,
+    attach: sketch.attach,
+    ...copyOutputSettings(sketch),
+    status: "queued" as const,
     error: null,
     errorRaw: null,
     costEstimateUsd: null
-  });
-
-  queue.enqueue({
-    id: sketchId,
-    run: (controller) => runGeneration(sketchId, controller)
-  });
+  };
+  Object.assign(sketch, queued);
+  try {
+    const acquired = await withGenerationLock(sketchId, "submit", async () => {
+      if (
+        deletingSketches.has(sketchId) ||
+        getSketchById(sketchId)?.status !== "queued"
+      )
+        return;
+      ownedGenerations.add(sketchId);
+      try {
+        // Retry failed draft writes along with the queued status.
+        await patchSketch(sketchId, $state.snapshot(queued));
+        if (deletingSketches.has(sketchId) || !getSketchById(sketchId)) return;
+        await queue.enqueue({
+          id: sketchId,
+          run: (signal) =>
+            runGeneration(sketchId, signal, keyRevision, boardSettings)
+        });
+      } finally {
+        ownedGenerations.delete(sketchId);
+      }
+    });
+    if (!acquired) void observeGeneration(sketch);
+  } catch (error) {
+    if (deletingSketches.has(sketchId) || !getSketchById(sketchId)) return;
+    // Even when storage itself is unavailable, leave the local draft retryable.
+    Object.assign(sketch, {
+      status: "error",
+      error: humanizeError(error),
+      errorRaw: null
+    });
+    throw error;
+  }
 }
 
 async function recordGenerationAttempt(
@@ -941,42 +939,29 @@ async function recordGenerationAttempt(
 
 async function runGeneration(
   sketchId: ID,
-  controller: AbortController
+  signal: AbortSignal,
+  keyRevision: number,
+  boardSettings: RequestContext
 ): Promise<void> {
-  const sketch = boardState.sketches.find((s) => s.id === sketchId);
+  const sketch = getSketchById(sketchId);
   if (!sketch) return;
-  const chain = boardState.chains.find((c) => c.id === sketch.chainId);
-  if (!chain) return;
+  const chain = getChainById(sketch.chainId);
   const board = boardState.board;
-  if (!board) return;
+  if (!chain || !board)
+    throw new Error("The sketch's chain is no longer available.");
   const apiKey = auth.apiKey;
-  if (!apiKey) {
-    await updateSketch(sketchId, {
-      status: "error",
-      error: "No API key set.",
-      errorRaw: null
-    });
-    return;
-  }
-
-  const capabilities = capabilitiesFor(chain.modelId);
-  if (!capabilities) {
-    await updateSketch(sketchId, {
-      status: "error",
-      error: "Model capabilities unknown.",
-      errorRaw: null
-    });
-    return;
-  }
-
-  await updateSketch(sketchId, { status: "generating" });
-
-  const stagedImageIds: ID[] = [];
   let requestSnapshot: SketchRequestSnapshot | null = null;
   let requestStarted = false;
   let responseReceived = false;
   try {
+    if (!apiKey || auth.revision !== keyRevision)
+      throw new Error("The API key changed. Review the sketch and retry.");
+    await updateSketch(sketchId, { status: "generating" });
+    signal.throwIfAborted();
     await loadImageEndpoints(chain.modelId);
+    signal.throwIfAborted();
+    const capabilities = capabilitiesFor(chain.modelId);
+    if (!capabilities) throw new Error("Model capabilities unknown.");
     if (
       isGptImage26(chain.modelId) &&
       (!capabilities.advanced.endpoint || capabilities.advanced.error)
@@ -991,9 +976,10 @@ async function runGeneration(
     const composed = await composeRequest({
       sketch,
       chainSketches,
-      boardSettings: board.settings,
+      boardSettings,
       capabilities,
       getImageBase64: async (id) => {
+        signal.throwIfAborted();
         const stored = await getDisplayImage(id);
         if (!["image/png", "image/jpeg", "image/webp"].includes(stored.mime)) {
           throw new Error(
@@ -1010,114 +996,54 @@ async function runGeneration(
     });
     requestSnapshot = composed.snapshot;
 
-    // Validate the effective input count before estimating or sending.
-    if (composed.inputImageCount < capabilities.minInputImages) {
-      await updateSketch(sketchId, {
-        status: "error",
-        error: `This model requires at least ${capabilities.minInputImages} reference image${capabilities.minInputImages === 1 ? "" : "s"}. Attach more images before generating.`,
-        errorRaw: null
-      });
-      return;
-    }
-    if (composed.inputImageCount > capabilities.maxInputImages) {
-      await updateSketch(sketchId, {
-        status: "error",
-        error: `Too many reference images (${composed.inputImageCount} > ${capabilities.maxInputImages}). Uncheck some attachments.`,
-        errorRaw: null
-      });
-      return;
-    }
-
     const estimate = estimateCost(
       capabilities,
       composed.inputImageCount,
       sketch.outputCount ?? 1
     );
-    const reservationTotal = (chainOnly: boolean) =>
-      Object.entries(costReservations).reduce(
+    await updateSketch(sketchId, { costEstimateUsd: estimate });
+    signal.throwIfAborted();
+    if (auth.revision !== keyRevision)
+      throw new Error("The API key changed. Review the sketch and retry.");
+    // Check current limits and reserve without yielding to other jobs.
+    checkBudget(
+      "Session",
+      board.settings.sessionCostCapUsd,
+      getSessionBudgetUsed(),
+      estimate
+    );
+    if (chain.chainCostCapUsd !== null) {
+      const reserved = Object.entries(costReservations).reduce(
         (sum, [id, value]) =>
-          sum +
-          (!chainOnly || getSketchById(id)?.chainId === chain.id ? value : 0),
+          sum + (getSketchById(id)?.chainId === chain.id ? value : 0),
         0
       );
-    const sessionCap = board.settings.sessionCostCapUsd;
-    const chainCap = chain.chainCostCapUsd;
-    if (
-      (sessionCap !== null && getSessionBudgetUsed() >= sessionCap) ||
-      (chainCap !== null &&
-        chainCostTotal(chain.id) + reservationTotal(true) >= chainCap)
-    ) {
-      throw new Error(
-        "The cost cap is already reached, including in-flight estimates. Increase it before generating."
+      checkBudget(
+        "Chain",
+        chain.chainCostCapUsd,
+        chainCostTotal(chain.id) + reserved,
+        estimate
       );
     }
-    if (estimate !== null) {
-      if (
-        sessionCap !== null &&
-        getSessionBudgetUsed() + estimate > sessionCap
-      ) {
-        await updateSketch(sketchId, {
-          status: "error",
-          error:
-            "Session cost cap would be exceeded. Increase the cap or clear existing cost.",
-          errorRaw: null
-        });
-        return;
-      }
-      if (
-        chainCap !== null &&
-        chainCostTotal(chain.id) + reservationTotal(true) + estimate > chainCap
-      ) {
-        await updateSketch(sketchId, {
-          status: "error",
-          error:
-            "Chain cost cap would be exceeded. Increase the cap or clear existing cost.",
-          errorRaw: null
-        });
-        return;
-      }
-      costReservations[sketchId] = estimate;
-      await updateSketch(sketchId, { costEstimateUsd: estimate });
-    } else {
-      await updateSketch(sketchId, { costEstimateUsd: null });
-    }
+    if (estimate !== null) costReservations[sketchId] = estimate;
 
-    const onImages = (images: { image_url: { url: string } }[]) => {
-      streamingPreviews[sketchId] = images.map((img) => img.image_url.url);
+    const onImages = (images: CompletionImageItem[]) => {
+      if (!signal.aborted)
+        streamingPreviews[sketchId] = images.map((img) => img.image_url.url);
     };
     requestStarted = true;
     const response =
       composed.generationApi === "images"
         ? composed.body.stream
-          ? await imageGenerationStream(
-              composed.body as ImageGenerationRequest,
-              apiKey,
-              controller.signal,
-              { onImages }
-            )
-          : await imageGeneration(
-              composed.body as ImageGenerationRequest,
-              apiKey,
-              controller.signal
-            )
+          ? await imageGenerationStream(composed.body, apiKey, signal, {
+              onImages
+            })
+          : await imageGeneration(composed.body, apiKey, signal)
         : composed.body.stream
-          ? await chatCompletionStream(
-              composed.body as Exclude<
-                typeof composed.body,
-                ImageGenerationRequest
-              >,
-              apiKey,
-              controller.signal,
-              { onImages }
-            )
-          : await chatCompletion(
-              composed.body as Exclude<
-                typeof composed.body,
-                ImageGenerationRequest
-              >,
-              apiKey,
-              controller.signal
-            );
+          ? await chatCompletionStream(composed.body, apiKey, signal, {
+              onImages
+            })
+          : await chatCompletion(composed.body, apiKey, signal);
 
     responseReceived = true;
     await recordGenerationAttempt(
@@ -1125,7 +1051,7 @@ async function runGeneration(
       response,
       composed.snapshot,
       apiKey,
-      controller.signal
+      signal
     );
 
     if (!response.choices?.[0]?.message?.images?.length) {
@@ -1137,7 +1063,8 @@ async function runGeneration(
       return;
     }
 
-    // Store generated images as Blobs
+    // Decode and validate the whole response before opening a write transaction.
+    const images: StoredImage[] = [];
     const warnings: string[] = [];
     const expectedMime = (
       {
@@ -1149,9 +1076,10 @@ async function runGeneration(
       } as Record<string, string>
     )[sketch.outputFormat ?? ""];
     for (const imgItem of response.choices[0].message.images) {
+      signal.throwIfAborted();
       const blob = await embeddedImageBlob(imgItem?.image_url?.url);
-      const stored = await storeImageBlob(blob, "generated");
-      stagedImageIds.push(stored.id);
+      const stored = await prepareStoredImage(blob, "generated");
+      images.push(stored);
       if (expectedMime && stored.mime !== expectedMime)
         warnings.push(
           `Requested ${sketch.outputFormat}, but the provider returned ${stored.mime}. The original output was preserved.`
@@ -1162,64 +1090,57 @@ async function runGeneration(
         );
     }
 
-    if (controller.signal.aborted) {
-      const imageIds = stagedImageIds.splice(0);
-      await decrementRefCountAndMaybeDelete(imageIds);
-      return;
-    }
-
-    await updateSketch(sketchId, {
-      status: "done",
-      resultImageIds: [...stagedImageIds],
-      requestSnapshot: composed.snapshot,
+    signal.throwIfAborted();
+    const result = {
+      status: "done" as const,
+      resultImageIds: images.map((image) => image.id),
       error: null,
       errorRaw: null,
       resultWarning: warnings.length ? [...new Set(warnings)].join(" ") : null
-    });
-    stagedImageIds.length = 0;
+    };
+    await patchSketch(sketchId, result, images, "generation");
+    Object.assign(sketch, result);
   } catch (e) {
-    if (stagedImageIds.length > 0) {
-      const imageIds = stagedImageIds.splice(0);
-      await decrementRefCountAndMaybeDelete(imageIds);
-    }
-    if (
-      controller.signal.aborted ||
-      (e instanceof DOMException && e.name === "AbortError")
-    ) {
-      // Cancelled by trash — don't update status (sketch is being deleted)
-      return;
-    }
+    if (signal.aborted) return;
     let displayError: unknown = e;
-    if (
-      requestSnapshot &&
-      (e instanceof ImageResponseError ||
-        (e instanceof OpenRouterApiError && e.inBand))
-    ) {
+    if (apiKey && requestSnapshot && hasAttemptDetails(e)) {
       try {
         await recordGenerationAttempt(
           sketch,
           { id: e.generationId, usage: e.usage },
           requestSnapshot,
           apiKey,
-          controller.signal
+          signal
         );
       } catch (billingError) {
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         displayError = new Error(
           `${humanizeError(e)} Saving billing details failed: ${humanizeError(billingError)}`,
           { cause: billingError }
         );
       }
     }
-    if (controller.signal.aborted) return;
+    if (signal.aborted) return;
     await updateSketch(sketchId, {
       status: "error",
-      resultImageIds: [],
       error: humanizeError(displayError),
       errorRaw: rawErrorDetails(e),
+      // If storing the attempt itself failed, retry its billing fields with
+      // the error. The in-memory amount already includes this attempt.
+      ...(responseReceived || hasAttemptDetails(e)
+        ? {
+            costActualUsd: sketch.costActualUsd,
+            costUnreported: sketch.costUnreported,
+            generationId: sketch.generationId,
+            requestSnapshot: sketch.requestSnapshot,
+            resultMetadata: sketch.resultMetadata
+          }
+        : {}),
       ...(requestStarted &&
       !responseReceived &&
-      (e instanceof TypeError || e instanceof SyntaxError)
+      (e instanceof TypeError ||
+        e instanceof SyntaxError ||
+        (e instanceof DOMException && e.name === "AbortError"))
         ? { costUnreported: true }
         : {})
     });
@@ -1229,320 +1150,59 @@ async function runGeneration(
   }
 }
 
-// ── Cancel ────────────────────────────────────────────────────────────────────
-// Not exported: only used internally by trashSketchesFrom() below. Trashing a
-// queued/generating card is the only way to cancel a job (no standalone
-// cancel button in the UI).
-function cancelSketch(sketchId: ID): void {
-  queue.cancel(sketchId);
-}
-
-// ── Retry (error cards only) ──────────────────────────────────────────────────
-
-export function retrySketch(sketchId: ID): void {
-  const sketch = boardState.sketches.find((s) => s.id === sketchId);
-  if (!sketch || sketch.status !== "error") return;
-  void updateSketch(sketchId, { status: "draft", error: null, errorRaw: null });
-  submitSketch(sketchId);
-}
-
 // ── Trash (cascade) ───────────────────────────────────────────────────────────
 
-/** Delete all sketches at order >= fromOrder in the chain, then the chain if empty. */
+function removeFromBoard(chainId: ID, fromOrder: number) {
+  boardState.sketches = boardState.sketches.filter(
+    (s) => s.chainId !== chainId || s.order < fromOrder
+  );
+  if (!sketchesForChain(chainId).length)
+    boardState.chains = boardState.chains.filter((c) => c.id !== chainId);
+}
+
 export async function trashSketchesFrom(
   chainId: ID,
   fromOrder: number
 ): Promise<void> {
-  const doomed = boardState.sketches.filter(
-    (s) => s.chainId === chainId && s.order >= fromOrder
+  const doomed = sketchesForChain(chainId).filter(
+    (sketch) => sketch.order >= fromOrder
   );
-
-  // Cancel any active jobs first
-  for (const s of doomed) {
-    if (s.status === "queued" || s.status === "generating") {
-      cancelSketch(s.id);
+  if (doomed.some((sketch) => observedGenerations[sketch.id]))
+    throw new Error(
+      "This sketch is active in another tab. Cancel it there or wait for it to finish."
+    );
+  const cancelled = new Set<ID>();
+  for (const sketch of doomed) {
+    deletingSketches.add(sketch.id);
+    if (ownedGenerations.has(sketch.id)) cancelled.add(sketch.id);
+    queue.cancel(sketch.id);
+  }
+  try {
+    await deleteSketchesFrom(chainId, fromOrder, cancelled);
+    removeFromBoard(chainId, fromOrder);
+  } catch (error) {
+    for (const sketch of doomed) {
+      if (isInFlight(sketch))
+        void observeGeneration(
+          sketch,
+          "Generation cancelled. The sketch could not be deleted."
+        );
     }
-  }
-
-  // Collect all generated image IDs to decrement
-  const allImageIds = doomed.flatMap((s) => [
-    ...s.resultImageIds,
-    ...ownedInputImages(s)
-  ]);
-  await decrementRefCountAndMaybeDelete(allImageIds);
-
-  // Delete from DB
-  for (const s of doomed) {
-    await deleteSketch(s.id);
-  }
-
-  // Remove from state
-  boardState.sketches = boardState.sketches.filter(
-    (s) => !(s.chainId === chainId && s.order >= fromOrder)
-  );
-
-  // If chain is now empty, delete it
-  const remaining = boardState.sketches.filter((s) => s.chainId === chainId);
-  if (remaining.length === 0) {
-    await deleteChain(chainId);
-    boardState.chains = boardState.chains.filter((c) => c.id !== chainId);
+    throw error;
+  } finally {
+    for (const sketch of doomed) deletingSketches.delete(sketch.id);
   }
 }
 
 // ── Forks ───────────────────────────────────────────────────────────────────
 
-export type ForkCount = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
-
-function completedPathThrough(source: Sketch): Sketch[] {
-  const path = sketchesForChain(source.chainId).filter(
-    (sketch) => sketch.order <= source.order
-  );
-  if (path.some((sketch) => sketch.status !== "done")) {
-    throw new Error("Forks require a completed chain path");
-  }
-  return JSON.parse(JSON.stringify(path)) as Sketch[];
-}
-
-function newForkChain(
-  source: Sketch,
-  kind: "initial" | "reroll" | "refinement"
-): Chain {
-  const sourceChain = boardState.chains.find((c) => c.id === source.chainId);
-  if (!sourceChain) throw new Error("Source chain not found");
-  const maxOrder = boardState.chains.reduce((m, c) => Math.max(m, c.order), -1);
-  return {
-    id: newId(),
-    boardId: DEFAULT_BOARD_ID,
-    order: maxOrder + 1,
-    modelId: sourceChain.modelId,
-    forkedFrom: {
-      chainId: source.chainId,
-      sketchId: source.id,
-      sketchOrder: source.order,
-      kind
-    },
-    chainCostCapUsd: null,
-    createdAt: Date.now()
-  };
-}
-
-function initialForkDraft(
-  source: Sketch,
-  chainId: ID,
-  modelId: string
-): Sketch {
-  return {
-    id: newId(),
-    chainId,
-    parentSketchId: null,
-    order: 0,
-    modelId,
-    prompt: source.prompt,
-    attach: { ...source.attach },
-    ...copyGenerationSettings(source),
-    status: "draft",
-    error: null,
-    errorRaw: null,
-    costEstimateUsd: null,
-    costActualUsd: null,
-    resultImageIds: [],
-    requestSnapshot: null,
-    createdAt: Date.now()
-  };
-}
-
-/** Create one to ten independent initial-run drafts with copied settings. */
-export async function forkInitialDrafts(
-  sourceSketchId: ID,
+export async function forkSketch(
+  sketchId: ID,
+  kind: ForkKind,
   count: ForkCount
-): Promise<Chain[]> {
-  const source = boardState.sketches.find((s) => s.id === sourceSketchId);
-  if (
-    !source ||
-    (source.status !== "draft" && source.status !== "error") ||
-    source.parentSketchId !== null
-  ) {
-    throw new Error("Only a root draft can create initial forks");
-  }
-
-  const forks: Chain[] = [];
-  for (let index = 0; index < count; index++) {
-    const chain = newForkChain(source, "initial");
-    const draft = initialForkDraft(source, chain.id, chain.modelId);
-    await persistFork(chain, [], draft);
-    forks.push(chain);
-  }
-  return forks;
-}
-
-function copyCompletedPath(path: Sketch[], newChainId: ID): Sketch[] {
-  const copiedIds = new Map<ID, ID>();
-  for (const sketch of path) copiedIds.set(sketch.id, newId());
-  return path.map((sketch) => ({
-    ...sketch,
-    id: copiedIds.get(sketch.id)!,
-    chainId: newChainId,
-    parentSketchId: sketch.parentSketchId
-      ? (copiedIds.get(sketch.parentSketchId) ?? null)
-      : null,
-    // Copied history reuses an existing image; it did not incur a new request
-    // or cost in this fork.
-    costEstimateUsd: null,
-    costActualUsd: null,
-    costUnreported: false,
-    createdAt: Date.now()
-  }));
-}
-
-async function persistSketchesWithImages(
-  sketches: Sketch[],
-  chain?: Chain
 ): Promise<void> {
-  const db = await getDB();
-  const tx = db.transaction(["chains", "sketches", "images"], "readwrite");
-  try {
-    if (chain) await tx.objectStore("chains").put(chain);
-    for (const sketch of sketches) {
-      for (const id of [
-        ...sketch.resultImageIds,
-        ...ownedInputImages(sketch)
-      ]) {
-        const image = await tx.objectStore("images").get(id);
-        if (!image)
-          throw new Error("A referenced image is no longer available.");
-        image.refCount++;
-        await tx.objectStore("images").put(image);
-      }
-      await tx.objectStore("sketches").put(sketch);
-    }
-    await tx.done;
-  } catch (error) {
-    try {
-      tx.abort();
-    } catch (abortError) {
-      if (!(
-        abortError instanceof DOMException &&
-        abortError.name === "InvalidStateError"
-      ))
-        throw abortError;
-    }
-    await tx.done.then(
-      () => {},
-      () => {}
-    );
-    throw error;
-  }
-}
-
-async function persistFork(
-  chain: Chain,
-  copies: Sketch[],
-  draft: Sketch
-): Promise<void> {
-  await persistSketchesWithImages([...copies, draft], chain);
-  boardState.chains.push(chain);
-  boardState.sketches.push(...copies, draft);
-}
-
-function refinementDraft(
-  parent: Sketch,
-  template: Sketch,
-  chainId: ID,
-  modelId: string,
-  prompt: string
-): Sketch {
-  return {
-    id: newId(),
-    chainId,
-    parentSketchId: parent.id,
-    order: parent.order + 1,
-    modelId,
-    prompt,
-    attach: { ...template.attach },
-    ...copyRefinementSettings(template),
-    status: "draft",
-    error: null,
-    errorRaw: null,
-    costEstimateUsd: null,
-    costActualUsd: null,
-    resultImageIds: [],
-    requestSnapshot: null,
-    createdAt: Date.now()
-  };
-}
-
-/** Re-run a completed prompt in one to ten new rows with editable settings. */
-export async function forkReroll(
-  sourceSketchId: ID,
-  count: ForkCount = 1
-): Promise<Chain[]> {
-  const source = boardState.sketches.find((s) => s.id === sourceSketchId);
-  if (!source || source.status !== "done") {
-    throw new Error("Only completed sketches can be re-run in a fork");
-  }
-  const path = completedPathThrough(source).slice(0, -1);
-  const forks: Chain[] = [];
-  for (let index = 0; index < count; index++) {
-    const chain = newForkChain(source, "reroll");
-    const copies = copyCompletedPath(path, chain.id);
-    const draft: Sketch = {
-      id: newId(),
-      chainId: chain.id,
-      parentSketchId: copies.at(-1)?.id ?? null,
-      order: source.order,
-      modelId: chain.modelId,
-      prompt: source.prompt,
-      attach: { ...source.attach },
-      ...copyGenerationSettings(source),
-      status: "draft",
-      error: null,
-      errorRaw: null,
-      costEstimateUsd: null,
-      costActualUsd: null,
-      resultImageIds: [],
-      requestSnapshot: null,
-      createdAt: Date.now()
-    };
-    await persistFork(chain, copies, draft);
-    forks.push(chain);
-  }
-  return forks;
-}
-
-/** Create one to ten refinement branches from a completed parent.
- * A draft/error refinement resolves to its completed parent, enabling siblings
- * before the first refinement is generated while preserving the draft's
- * prompt and settings. */
-export async function forkRefinementDrafts(
-  sourceSketchId: ID,
-  count: ForkCount
-): Promise<Chain[]> {
-  const selected = boardState.sketches.find((s) => s.id === sourceSketchId);
-  if (!selected) throw new Error("Source sketch not found");
-  const source =
-    selected.status === "done"
-      ? selected
-      : selected.parentSketchId &&
-          (selected.status === "draft" || selected.status === "error")
-        ? boardState.sketches.find((s) => s.id === selected.parentSketchId)
-        : undefined;
-  if (!source || source.status !== "done") {
-    throw new Error("Fork a completed sketch or one of its draft refinements");
-  }
-
-  const forks: Chain[] = [];
-  for (let index = 0; index < count; index++) {
-    const chain = newForkChain(source, "refinement");
-    const copies = copyCompletedPath(completedPathThrough(source), chain.id);
-    const draft = refinementDraft(
-      copies.at(-1)!,
-      selected,
-      chain.id,
-      chain.modelId,
-      selected.prompt
-    );
-    await persistFork(chain, copies, draft);
-    forks.push(chain);
-  }
-  return forks;
+  const selected = getSketchById(sketchId);
+  if (!selected) throw new Error("Source sketch not found.");
+  const row = $state.snapshot(sketchesForChain(selected.chainId));
+  await createRows(forkRows(row, sketchId, kind, count));
 }

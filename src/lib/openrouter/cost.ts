@@ -5,6 +5,23 @@ import type {
   CompletionUsage
 } from "./types";
 
+function unitPrice(raw: unknown): number {
+  if (typeof raw !== "number" && typeof raw !== "string") return 0;
+  const price = Number(raw);
+  return Number.isFinite(price) && price > 0 ? price : 0;
+}
+
+function priceComponents(pricing: ModelPricing) {
+  return {
+    prompt: unitPrice(pricing.prompt),
+    completion: unitPrice(pricing.completion),
+    image: unitPrice(pricing.image),
+    request: unitPrice(pricing.request),
+    imageOutput: unitPrice(pricing.image_output),
+    imageToken: unitPrice(pricing.image_token)
+  };
+}
+
 /**
  * Lower-bound pre-send estimate in USD from the model's per-input-image and
  * per-request pricing. Returns null when these fields don't produce a positive
@@ -16,28 +33,33 @@ export function estimateCost(
   inputImageCount: number,
   outputCount = 1
 ): number | null {
-  if (capabilities.id.endsWith(":free")) return 0;
+  if (isFreeModelId(capabilities.id)) return 0;
   const lines = capabilities.advanced.endpoint?.pricing;
   if (lines) {
-    if (lines.some((line) => line.unit !== "image" || line.variant))
+    if (
+      !Array.isArray(lines) ||
+      lines.some(
+        (line) =>
+          line?.unit !== "image" ||
+          line.variant ||
+          !["input_image", "output_image"].includes(line.billable) ||
+          !Number.isFinite(line.cost_usd) ||
+          line.cost_usd < 0
+      )
+    )
       return null;
     const estimate = lines.reduce(
       (sum, line) =>
         sum +
         line.cost_usd *
-          (line.billable === "output_image"
-            ? outputCount
-            : line.billable === "input_image"
-              ? inputImageCount
-              : 0),
+          (line.billable === "output_image" ? outputCount : inputImageCount),
       0
     );
     return Number.isFinite(estimate) && estimate > 0 ? estimate : null;
   }
   const { pricing } = capabilities;
-  const imageCost = parseFloat(pricing?.image ?? "0");
-  const requestCost = parseFloat(pricing?.request ?? "0");
-  const estimate = requestCost + imageCost * inputImageCount;
+  const estimate =
+    unitPrice(pricing.request) + unitPrice(pricing.image) * inputImageCount;
   return Number.isFinite(estimate) && estimate > 0 ? estimate : null;
 }
 
@@ -54,9 +76,10 @@ export function parseCostFromResponse(
 export function parseCostFromUsage(
   usage: CompletionUsage | undefined
 ): number | null {
-  const cost = usage?.total_cost ?? usage?.cost;
-  if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0)
-    return cost;
+  for (const cost of [usage?.total_cost, usage?.cost]) {
+    if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0)
+      return cost;
+  }
   return null;
 }
 
@@ -65,6 +88,39 @@ export function addKnownCost(
   attempt: number | null
 ): number | null {
   return attempt === null ? previous : (previous ?? 0) + attempt;
+}
+
+/** A blank input removes the limit. Zero is a valid cap. */
+export function readCostCap(input: {
+  value: string;
+  validity: { badInput: boolean };
+}): number | null {
+  if (input.validity.badInput) throw new Error("Enter a valid cost cap.");
+  if (!input.value.trim()) return null;
+  const value = Number(input.value);
+  if (!Number.isFinite(value) || value < 0)
+    throw new Error(
+      "Enter a nonnegative cost cap, or leave the field blank to remove it."
+    );
+  return value;
+}
+
+export function checkBudget(
+  name: "Session" | "Chain",
+  cap: number | null,
+  used: number,
+  estimate: number | null
+): void {
+  if (cap === null) return;
+  if (used >= cap)
+    throw new Error(
+      `${name} cost cap reached, including in-flight estimates. Increase the cap to continue.`
+    );
+  // Permit a decimal sum such as 0.1 + 0.2 at a 0.30 cap.
+  if (estimate !== null && used + estimate - cap > Number.EPSILON * cap)
+    throw new Error(
+      `${name} cost cap would be exceeded. Increase the cap to continue.`
+    );
 }
 
 export function formatUsd(usd: number): string {
@@ -105,12 +161,8 @@ export function formatModelPricing(
 ): string | null {
   if (isFreeModelId(modelId)) return "Free";
 
-  const prompt = parseFloat(pricing.prompt ?? "0");
-  const completion = parseFloat(pricing.completion ?? "0");
-  const image = parseFloat(pricing.image ?? "0");
-  const request = parseFloat(pricing.request ?? "0");
-  const imageOutput = parseFloat(pricing.image_output ?? "0");
-  const imageToken = parseFloat(pricing.image_token ?? "0");
+  const { prompt, completion, image, request, imageOutput, imageToken } =
+    priceComponents(pricing);
 
   const parts: string[] = [];
   if (prompt > 0) parts.push(`${formatUsd(prompt * 1_000_000)}/1M in`);
@@ -143,12 +195,8 @@ export function pricingTier(
 ): PricingTier | null {
   if (isFreeModelId(modelId)) return "$";
 
-  const prompt = parseFloat(pricing.prompt ?? "0");
-  const completion = parseFloat(pricing.completion ?? "0");
-  const image = parseFloat(pricing.image ?? "0");
-  const request = parseFloat(pricing.request ?? "0");
-  const imageOutput = parseFloat(pricing.image_output ?? "0");
-  const imageToken = parseFloat(pricing.image_token ?? "0");
+  const { prompt, completion, image, request, imageOutput, imageToken } =
+    priceComponents(pricing);
 
   if (completion > 0 || prompt > 0) {
     const perMillion = (completion || prompt) * 1_000_000;

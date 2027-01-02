@@ -6,25 +6,31 @@
         addSketchReference,
         removeSketchReference,
         selectEditSource,
-        updateSketchReferences,
+        reorderSketchReferences,
         extractRasterReference,
         clearMarkup
     } from "../lib/state/board.svelte";
     import MediaPreview from "./MediaPreview.svelte";
     import MarkupEditor from "./MarkupEditor.svelte";
 
-    const {
+    let {
         sketch,
         capabilities,
-        parentImageIds
+        parentImageIds,
+        busy = $bindable(false)
     }: {
         sketch: Sketch;
         capabilities: ModelCapabilities | undefined;
         parentImageIds: string[];
+        busy?: boolean;
     } = $props();
     const references = $derived(sketch.referenceImageIds ?? []);
+    const maxInputs = $derived(
+        capabilities?.generationApi === "images"
+            ? capabilities.maxInputImages
+            : 0
+    );
     let error = $state("");
-    let busy = $state(false);
     let uploadInput = $state<HTMLInputElement>();
 
     async function action(run: () => Promise<void>) {
@@ -46,54 +52,68 @@
         });
         input.value = "";
     }
+    async function chooseSource(input: HTMLSelectElement) {
+        await action(() => selectEditSource(sketch.id, input.value || null));
+        input.value = sketch.editSourceImageId ?? "";
+    }
     function move(index: number, direction: number) {
         const next = [...references];
         const target = index + direction;
         [next[index], next[target]] = [next[target]!, next[index]!];
-        void action(() =>
-            updateSketchReferences(sketch.id, { referenceImageIds: next })
-        );
+        void action(() => reorderSketchReferences(sketch.id, next));
+    }
+    async function convert(id: string) {
+        if (busy)
+            throw new Error("Wait for the current reference update to finish.");
+        busy = true;
+        try {
+            await extractRasterReference(sketch.id, id);
+        } finally {
+            busy = false;
+        }
     }
     async function remove(id: string) {
         await action(() => removeSketchReference(sketch.id, id));
         await tick();
-        uploadInput?.focus();
+        if (document.activeElement === document.body) uploadInput?.focus();
     }
 </script>
 
-{#if capabilities?.generationApi === "images" && capabilities.maxInputImages > 0}
+{#if maxInputs > 0 || references.length || sketch.editSourceImageId || sketch.markup}
     <details class="sketch-references">
         <summary>
             Subject references and edit source ({references.length})
         </summary>
-        <p>
-            Up to {capabilities.maxInputImages} inputs total, including previous outputs
-            and checked global references. PNG, JPEG, or WebP.
-        </p>
-        <label>
-            Upload subject references
-            <input
-                bind:this={uploadInput}
-                type="file"
-                multiple
-                accept="image/png,image/jpeg,image/webp"
-                onchange={upload}
-                disabled={busy}
-            />
-        </label>
-        {#if parentImageIds.length || references.length}
+        {#if maxInputs > 0}
+            <p>
+                Up to {maxInputs} inputs total, including previous outputs and checked
+                global references. PNG, JPEG, or WebP.
+            </p>
+            <label>
+                Upload subject references
+                <input
+                    bind:this={uploadInput}
+                    type="file"
+                    multiple
+                    accept="image/png,image/jpeg,image/webp"
+                    onchange={upload}
+                    disabled={busy}
+                />
+            </label>
+        {:else}
+            <p>
+                Saved edit inputs are unavailable with the current model
+                settings. Reload the model catalog or remove these inputs before
+                generating.
+            </p>
+        {/if}
+        {#if parentImageIds.length || references.length || sketch.editSourceImageId}
             <label>
                 Primary edit source
                 <select
                     value={sketch.editSourceImageId ?? ""}
                     disabled={busy}
-                    onchange={(event) =>
-                        void action(() =>
-                            selectEditSource(
-                                sketch.id,
-                                event.currentTarget.value || null
-                            )
-                        )}
+                    onchange={(event) => chooseSource(event.currentTarget)}
                 >
                     <option value="">
                         Use previous outputs in order (legacy)
@@ -103,10 +123,16 @@
                             Unavailable edit source - choose another
                         </option>
                     {/if}
-                    {#each parentImageIds as id, index (id)}<option value={id}>
+                    {#each parentImageIds as id, index (id)}<option
+                            value={id}
+                            disabled={!maxInputs}
+                        >
                             Previous output {index + 1}
                         </option>{/each}
-                    {#each references as id, index (id)}<option value={id}>
+                    {#each references as id, index (id)}<option
+                            value={id}
+                            disabled={!maxInputs}
+                        >
                             Subject reference {index + 1}
                         </option>{/each}
                 </select>
@@ -123,7 +149,7 @@
                     imageId={id}
                     alt="Previous output {index + 1}"
                     compact
-                    onConvert={() => extractRasterReference(sketch.id, id)}
+                    onConvert={maxInputs ? () => convert(id) : undefined}
                 />
             </details>
         {/each}
@@ -163,8 +189,8 @@
                 </div>
             </div>
         {/each}
-        {#if capabilities.advanced.markup}
-            <MarkupEditor {sketch} />
+        {#if maxInputs && capabilities?.advanced.markup}
+            <MarkupEditor {sketch} bind:busy />
         {:else if sketch.markup}
             <p>
                 Saved markup is unavailable on this endpoint. Remove it or retry

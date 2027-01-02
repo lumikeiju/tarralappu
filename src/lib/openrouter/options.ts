@@ -2,7 +2,47 @@ import type { Sketch, ID } from "../db/schema";
 import type { ImageGenerationRequest, ModelCapabilities } from "./types";
 import { effectiveOption, isGptImage26 } from "./capabilities";
 
-export function copyGenerationSettings(sketch: Sketch) {
+type OutputOptions = Pick<
+  Sketch,
+  "outputCount" | "outputFormat" | "outputCompression" | "seed"
+>;
+
+/** A later discovery response may hide the very controls required to fix a
+ * saved draft. Offer an explicit reset of just the incompatible fields. */
+export function unsupportedOutputReset(
+  options: OutputOptions,
+  caps: ModelCapabilities
+): OutputOptions | null {
+  const reset: OutputOptions = {};
+  const count = options.outputCount ?? 1;
+  if (!Number.isInteger(count) || count < 1 || count > caps.maxOutputs)
+    reset.outputCount = 1;
+  if (
+    options.outputFormat &&
+    !caps.outputFormats.includes(options.outputFormat)
+  )
+    reset.outputFormat = null;
+  const compression = options.outputCompression;
+  const range = caps.outputCompression;
+  if (
+    compression != null &&
+    (!range ||
+      !Number.isInteger(compression) ||
+      compression < range.min ||
+      compression > range.max)
+  )
+    reset.outputCompression = null;
+  if (
+    options.seed != null &&
+    (!caps.supportsSeed ||
+      !Number.isSafeInteger(options.seed) ||
+      options.seed < 0)
+  )
+    reset.seed = null;
+  return Object.keys(reset).length ? reset : null;
+}
+
+export function copyOutputSettings(sketch: Sketch) {
   return {
     aspectRatio: sketch.aspectRatio,
     imageSize: sketch.imageSize,
@@ -14,7 +54,13 @@ export function copyGenerationSettings(sketch: Sketch) {
     seed: sketch.seed ?? null,
     streamEnabled: sketch.streamEnabled,
     reasoningEffort: sketch.reasoningEffort,
-    imageOptions: { ...sketch.imageOptions },
+    imageOptions: { ...sketch.imageOptions }
+  };
+}
+
+export function copyGenerationSettings(sketch: Sketch) {
+  return {
+    ...copyOutputSettings(sketch),
     referenceImageIds: [...(sketch.referenceImageIds ?? [])],
     editSourceImageId: sketch.editSourceImageId ?? null,
     ...(sketch.markup ? { markup: { ...sketch.markup } } : {})
@@ -89,18 +135,23 @@ export function imageRequestOptions(
   ImageGenerationRequest,
   "model" | "prompt" | "input_references" | "markup"
 > {
+  const unavailable = unsupportedOutputReset(sketch, caps);
   const format = sketch.outputFormat || undefined;
-  if (format && !caps.outputFormats.includes(format)) {
+  if (unavailable?.outputFormat !== undefined) {
     throw new Error(`This endpoint does not support ${format} output.`);
   }
   const vector = format === "svg" && isGptImage26(caps.id);
   const animated = format === "gif";
+  const background = effectiveOption(
+    sketch.background ?? "auto",
+    caps.background
+  );
   if (vector && isEdit)
     throw new Error(
       "Sunburst SVG output is generation-only. Start a new draft or rasterize the source."
     );
   if (
-    sketch.background === "transparent" &&
+    background === "transparent" &&
     format &&
     !["png", "webp"].includes(format)
   ) {
@@ -111,7 +162,7 @@ export function imageRequestOptions(
       caps.supportsStreaming && sketch.streamEnabled && !animated && !vector
   };
   const count = sketch.outputCount ?? 1;
-  if (!Number.isInteger(count) || count < 1 || count > caps.maxOutputs) {
+  if (unavailable?.outputCount !== undefined) {
     throw new Error(
       `Output count must be an integer from 1 to ${caps.maxOutputs}.`
     );
@@ -124,10 +175,6 @@ export function imageRequestOptions(
   const aspect = effectiveOption(sketch.aspectRatio, caps.aspectRatios);
   const resolution = effectiveOption(sketch.imageSize, caps.imageSizes);
   const quality = effectiveOption(sketch.quality ?? "auto", caps.quality);
-  const background = effectiveOption(
-    sketch.background ?? "auto",
-    caps.background
-  );
   if (aspect) body.aspect_ratio = aspect;
   if (resolution) body.resolution = resolution;
   if (quality) body.quality = quality;
@@ -136,23 +183,13 @@ export function imageRequestOptions(
     typeof sketch.outputCompression === "number" &&
     ["jpeg", "webp"].includes(format ?? "")
   ) {
-    const range = caps.outputCompression;
-    if (
-      !range ||
-      !Number.isInteger(sketch.outputCompression) ||
-      sketch.outputCompression < range.min ||
-      sketch.outputCompression > range.max
-    ) {
+    if (unavailable?.outputCompression !== undefined) {
       throw new Error("Compression is outside this endpoint's accepted range.");
     }
     body.output_compression = sketch.outputCompression;
   }
   if (sketch.seed != null) {
-    if (
-      !caps.supportsSeed ||
-      !Number.isSafeInteger(sketch.seed) ||
-      sketch.seed < 0
-    ) {
+    if (unavailable?.seed !== undefined) {
       throw new Error("This endpoint does not accept the selected seed.");
     }
     body.seed = sketch.seed;
@@ -245,7 +282,10 @@ export function imageRequestOptions(
     sketch.markup;
   if (usesEndpoint) {
     const endpoint = advanced.endpoint;
-    if (!endpoint?.provider_tag)
+    if (
+      typeof endpoint?.provider_tag !== "string" ||
+      !endpoint.provider_tag.trim()
+    )
       throw new Error(
         "An eligible provider must be confirmed before using advanced image controls."
       );

@@ -5,6 +5,7 @@
         togglePinnedModel
     } from "../lib/state/board.svelte";
     import type { ModelCapabilities } from "../lib/openrouter/types";
+    import { humanizeError } from "../lib/openrouter/client";
     import { formatModelPricing, pricingTier } from "../lib/openrouter/cost";
     import {
         groupModelsByCreator,
@@ -26,6 +27,7 @@
     const groupName = `model-picker-${uid}`;
 
     let filter = $state("");
+    let pinError = $state("");
     let selectedSection = $state<ModelPickerSection>("pinned");
 
     function selectModel(id: string, section: ModelPickerSection) {
@@ -33,9 +35,14 @@
         onSelect(id);
     }
 
-    function toggleModelPin(id: string) {
+    async function toggleModelPin(id: string) {
+        pinError = "";
         if (value === id && isPinned(id)) selectedSection = "catalog";
-        void togglePinnedModel(id);
+        try {
+            await togglePinnedModel(id);
+        } catch (cause) {
+            pinError = `Could not save model pins. ${humanizeError(cause)}`;
+        }
     }
 
     function label(m: ModelCapabilities, creator?: string): string {
@@ -78,11 +85,16 @@
             </span>
         {:else if boardState.modelsError}
             <span class="load-error" role="alert">Could not load models.</span>
-            <button class="btn-ghost retry" onclick={loadAvailableModels}>
+            <button
+                type="button"
+                class="btn-ghost retry"
+                onclick={loadAvailableModels}
+            >
                 Retry
             </button>
         {/if}
     </div>
+    {#if pinError}<span class="load-error" role="alert">{pinError}</span>{/if}
 
     <input
         type="text"
