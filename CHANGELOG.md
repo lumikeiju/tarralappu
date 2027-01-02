@@ -4,6 +4,12 @@
 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/) · [Conventional Commits](https://www.conventionalcommits.org/).
 
+## v2.2.4 (2027-01-01)
+
+### Fixed
+
+- Prevented stable promotions from requesting a second GitHub Pages build when one was already queued.
+
 ## v2.2.3 (2026-12-30)
 
 ### Security
