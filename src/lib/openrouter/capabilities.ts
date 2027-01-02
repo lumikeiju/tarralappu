@@ -50,7 +50,9 @@ export function advancedCapabilities(
   endpoint: ImageModelEndpoint | null = null
 ): AdvancedImageCapabilities {
   const params = endpoint?.supported_parameters;
-  const allowed = endpoint?.allowed_passthrough_parameters ?? [];
+  const allowed = Array.isArray(endpoint?.allowed_passthrough_parameters)
+    ? endpoint.allowed_passthrough_parameters
+    : [];
   function range(key: string, min: number, max: number) {
     const descriptor = params?.[key];
     if (descriptor?.type !== "range") return null;
@@ -72,7 +74,7 @@ export function advancedCapabilities(
     complexity: allowed.includes("complexity"),
     moderation: allowed.includes("moderation"),
     customSize: params?.size?.type === "boolean",
-    markup: params?.markup !== undefined,
+    markup: typeof params?.markup?.type === "string",
     partialImages: range("partial_images", 0, 3),
     frameCount: range("frame_count", 2, 16),
     frameDurationMs: range("frame_duration_ms", 20, 2000),
@@ -82,11 +84,24 @@ export function advancedCapabilities(
 }
 
 function enumValues(desc: ParameterDescriptor | undefined): string[] | null {
-  return desc?.type === "enum" ? desc.values : null;
+  if (desc?.type !== "enum" || !Array.isArray(desc.values)) return null;
+  return [
+    ...new Set(
+      desc.values.filter((item) => typeof item === "string" && item.trim())
+    )
+  ];
 }
 
-function rangeMax(desc: ParameterDescriptor | undefined): number | null {
-  return desc?.type === "range" ? desc.max : null;
+function integerRange(desc: ParameterDescriptor | undefined) {
+  if (
+    desc?.type !== "range" ||
+    !Number.isSafeInteger(desc.min) ||
+    !Number.isSafeInteger(desc.max) ||
+    desc.min < 0 ||
+    desc.min > desc.max
+  )
+    return null;
+  return { min: desc.min, max: desc.max };
 }
 
 /**
@@ -136,18 +151,17 @@ export function resolveCapabilities(
   // *some* image-shape control for them.
   const quality = enumValues(params?.quality) ?? [];
   const background = enumValues(params?.background) ?? [];
-  const inputReferences = params?.input_references;
-  const minInputImages =
-    inputReferences?.type === "range" ? inputReferences.min : 0;
-  const maxInputImages = rangeMax(inputReferences) ?? (discovery ? 0 : 1);
-  const maxOutputs = rangeMax(params?.n) ?? 1;
-  const outputCompression =
-    params?.output_compression?.type === "range"
-      ? {
-          min: params.output_compression.min,
-          max: params.output_compression.max
-        }
-      : null;
+  const inputReferences = integerRange(params?.input_references);
+  const minInputImages = inputReferences?.min ?? 0;
+  const maxInputImages =
+    inputReferences?.max ??
+    (!discovery &&
+    Array.isArray(model.architecture?.input_modalities) &&
+    model.architecture.input_modalities.includes("image")
+      ? 1
+      : 0);
+  const maxOutputs = Math.max(1, integerRange(params?.n)?.max ?? 1);
+  const outputCompression = integerRange(params?.output_compression);
   const outputFormats = enumValues(params?.output_format) ?? [];
   const supportsSeed = params?.seed?.type === "boolean";
 
@@ -174,9 +188,9 @@ export function resolveCapabilities(
       background.length > 0,
     // From discovery, so only Image API models can stream; their SSE events
     // carry partial previews (see imageGenerationStream() in client.ts).
-    supportsStreaming: discovery?.supports_streaming ?? false,
+    supportsStreaming: discovery?.supports_streaming === true,
     estimated: discovery === undefined,
-    pricing: model.pricing,
+    pricing: model.pricing ?? {},
     advanced: advancedCapabilities()
   };
 }
@@ -185,8 +199,32 @@ export function resolveAllCapabilities(
   models: RawModel[],
   discoveryEntries: ImageModelDiscoveryEntry[]
 ): ModelCapabilities[] {
-  const byId = new Map(discoveryEntries.map((d) => [d.id, d]));
-  return models.map((m) => resolveCapabilities(m, byId.get(m.id)));
+  if (!Array.isArray(models))
+    throw new Error("OpenRouter returned an invalid model catalog.");
+  const byId = new Map<string, ImageModelDiscoveryEntry>();
+  if (Array.isArray(discoveryEntries)) {
+    for (const entry of discoveryEntries)
+      if (typeof entry?.id === "string") byId.set(entry.id, entry);
+  }
+  // Both pickers use keyed lists. An invalid or duplicate catalog entry
+  // should not prevent the rest of the board from rendering.
+  const available = new Map<string, ModelCapabilities>();
+  for (const model of models) {
+    if (
+      typeof model?.id !== "string" ||
+      !model.id.trim() ||
+      typeof model.name !== "string" ||
+      !model.name.trim() ||
+      !Array.isArray(model.architecture?.output_modalities) ||
+      !model.architecture.output_modalities.includes("image") ||
+      available.has(model.id)
+    )
+      continue;
+    available.set(model.id, resolveCapabilities(model, byId.get(model.id)));
+  }
+  if (models.length && !available.size)
+    throw new Error("OpenRouter returned no usable image models.");
+  return [...available.values()];
 }
 
 /**

@@ -1,11 +1,6 @@
 <script lang="ts">
-    import { tick } from "svelte";
-    import {
-        auth,
-        settings,
-        setApiKey,
-        clearApiKey
-    } from "../lib/state/settings.svelte";
+    import { onMount, tick } from "svelte";
+    import { auth, setApiKey, clearApiKey } from "../lib/state/settings.svelte";
     import Admonition from "./Admonition.svelte";
 
     let inputKey = $state("");
@@ -15,12 +10,15 @@
     let keyInput = $state<HTMLInputElement>();
     let changeKeyButton = $state<HTMLButtonElement>();
 
+    onMount(() => (keyInput ?? changeKeyButton)?.focus());
+
     async function submit(e: SubmitEvent) {
         e.preventDefault();
         const trimmed = inputKey.trim();
         if (!trimmed) return;
         setApiKey(trimmed, remember);
         inputKey = "";
+        showKey = false;
         editing = false;
         await tick();
         changeKeyButton?.focus();
@@ -29,6 +27,7 @@
     async function disconnect() {
         clearApiKey();
         inputKey = "";
+        showKey = false;
         remember = false;
         editing = true;
         await tick();
@@ -43,7 +42,9 @@
 <div class="api-key-panel">
     {#if auth.apiKey && !editing}
         <div class="connected">
-            <span class="connected__badge" aria-label="API key set">Key ✓</span>
+            <span class="connected__badge">
+                Key ✓<span class="sr-only"> set</span>
+            </span>
             <button
                 class="btn-ghost"
                 bind:this={changeKeyButton}
@@ -118,6 +119,9 @@
                 </a>
             </p>
         </form>
+    {/if}
+    {#if auth.storageWarning}
+        <p role="alert" class="hint">{auth.storageWarning}</p>
     {/if}
 </div>
 

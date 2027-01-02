@@ -1,18 +1,18 @@
 <script lang="ts">
     import { onMount } from "svelte";
     import ModelPicker from "./ModelPicker.svelte";
-    import {
-        boardState,
-        createChain,
-        createRootSketch
-    } from "../lib/state/board.svelte";
+    import { boardState, createRootSketch } from "../lib/state/board.svelte";
     import { settings } from "../lib/state/settings.svelte";
 
     const { onClose }: { onClose: (createdSketchId?: string) => void } =
         $props();
 
     let promptInput = $state<HTMLTextAreaElement>();
-    onMount(() => promptInput?.focus());
+    onMount(() => {
+        // Show the draft actions along with the input when the form fits.
+        promptInput?.form?.scrollIntoView({ block: "nearest" });
+        promptInput?.focus();
+    });
 
     let modelId = $state<string | null>(
         boardState.board?.settings.defaultModelId ??
@@ -21,19 +21,21 @@
     );
     let prompt = $state("");
     let submitting = $state(false);
+    let error = $state("");
 
     async function submit(e: SubmitEvent) {
         e.preventDefault();
         if (!modelId || submitting) return;
         submitting = true;
+        error = "";
         try {
-            const chain = await createChain(modelId);
-            const sketch = await createRootSketch(
-                chain.id,
-                prompt.trim(),
-                modelId
-            );
+            const sketch = await createRootSketch(prompt.trim(), modelId);
             onClose(sketch.id);
+        } catch (cause) {
+            error =
+                cause instanceof Error
+                    ? cause.message
+                    : "Could not save the new draft.";
         } finally {
             submitting = false;
         }
@@ -57,6 +59,7 @@
         rows={3}
         placeholder="Add a prompt now or after creating the draft…"></textarea>
 
+    {#if error}<p role="alert" class="error-msg">{error}</p>{/if}
     <div class="composer__actions">
         <button
             type="submit"
@@ -65,7 +68,12 @@
         >
             {submitting ? "Creating…" : "Create Draft"}
         </button>
-        <button type="button" class="btn-ghost" onclick={() => onClose()}>
+        <button
+            type="button"
+            class="btn-ghost"
+            disabled={submitting}
+            onclick={() => onClose()}
+        >
             Cancel
         </button>
     </div>

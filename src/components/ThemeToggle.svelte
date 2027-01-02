@@ -1,21 +1,17 @@
 <script lang="ts">
+    import { MediaQuery } from "svelte/reactivity";
     import { settings, setTheme } from "../lib/state/settings.svelte";
 
-    function toggle() {
-        const current =
-            settings.theme ??
-            (window.matchMedia("(prefers-color-scheme: dark)").matches
-                ? "dark"
-                : "light");
-        setTheme(current === "dark" ? "light" : "dark");
-    }
-
+    const prefersDark = new MediaQuery("(prefers-color-scheme: dark)");
     const isDark = $derived(
-        settings.theme === "dark" ||
-            (settings.theme === null && typeof window !== "undefined"
-                ? window.matchMedia("(prefers-color-scheme: dark)").matches
-                : false)
+        settings.theme === null
+            ? prefersDark.current
+            : settings.theme === "dark"
     );
+
+    function toggle() {
+        setTheme(isDark ? "light" : "dark");
+    }
 </script>
 
 <button

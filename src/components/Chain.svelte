@@ -6,10 +6,10 @@
         chainCostTotal,
         createRefinementSketch,
         trashSketchesFrom,
-        updateChain,
-        boardState
+        updateChainCap,
+        capabilitiesFor
     } from "../lib/state/board.svelte";
-    import { formatUsd } from "../lib/openrouter/cost";
+    import { formatUsd, readCostCap } from "../lib/openrouter/cost";
     import SketchCard from "./SketchCard.svelte";
 
     const { chain, onRemoved }: { chain: Chain; onRemoved?: () => void } =
@@ -26,6 +26,8 @@
     let refineError = $state("");
 
     // Trash state: which order index triggered the pending-trash
+    let deleting = $state(false);
+    let deleteError = $state("");
     let pendingTrashFrom = $state<number | null>(null);
     const pendingTrashCount = $derived.by(() => {
         const from = pendingTrashFrom;
@@ -35,16 +37,32 @@
     });
 
     function onTrashClick(order: number) {
+        deleteError = "";
         pendingTrashFrom = order;
     }
     function onTrashCancel() {
         pendingTrashFrom = null;
     }
     async function onTrashConfirm() {
-        if (pendingTrashFrom === null) return;
-        const from = pendingTrashFrom;
-        pendingTrashFrom = null;
-        await trashSketchesFrom(chain.id, from);
+        if (pendingTrashFrom === null || deleting) return;
+        deleting = true;
+        deleteError = "";
+        try {
+            await trashSketchesFrom(chain.id, pendingTrashFrom);
+            pendingTrashFrom = null;
+        } catch (error) {
+            const source = sketches.find((s) => s.order === pendingTrashFrom);
+            pendingTrashFrom = null;
+            deleteError =
+                error instanceof Error
+                    ? error.message
+                    : "Could not delete the sketches.";
+            await tick();
+            if (source) document.getElementById(`trash-${source.id}`)?.focus();
+            return;
+        } finally {
+            deleting = false;
+        }
         if (sketchesForChain(chain.id).length === 0) {
             onRemoved?.();
             return;
@@ -72,15 +90,19 @@
         }
     }
 
-    let capInput = $state("");
-    $effect(() => {
-        capInput = chain.chainCostCapUsd?.toString() ?? "";
-    });
-
-    function onCapChange() {
-        const val = parseFloat(capInput);
-        const cap = isNaN(val) || val <= 0 ? null : val;
-        void updateChain(chain.id, { chainCostCapUsd: cap });
+    let capError = $state("");
+    async function onCapChange(event: FocusEvent) {
+        const input = event.currentTarget as HTMLInputElement;
+        capError = "";
+        try {
+            await updateChainCap(chain.id, readCostCap(input));
+        } catch (cause) {
+            input.value = chain.chainCostCapUsd?.toString() ?? "";
+            capError =
+                cause instanceof Error
+                    ? cause.message
+                    : "Could not save this cap.";
+        }
     }
 </script>
 
@@ -89,8 +111,7 @@
     <header class="chain-header">
         <div class="chain-meta">
             <span class="model-badge" title={chain.modelId}>
-                {boardState.availableModels.find((m) => m.id === chain.modelId)
-                    ?.name ?? chain.modelId}
+                {capabilitiesFor(chain.modelId)?.name ?? chain.modelId}
             </span>
             {#if chain.forkedFrom}
                 <span class="fork-badge" title="Forked chain">
@@ -116,7 +137,7 @@
                     min="0"
                     step="0.01"
                     placeholder="Cap $"
-                    bind:value={capInput}
+                    value={chain.chainCostCapUsd ?? ""}
                     onblur={onCapChange}
                     class="cap-input"
                     aria-label="Chain cost cap in USD"
@@ -125,6 +146,8 @@
         </div>
     </header>
 
+    {#if capError}<p role="alert" class="refine-error">{capError}</p>{/if}
+    {#if deleteError}<p role="alert" class="refine-error">{deleteError}</p>{/if}
     <!-- Cards row with decorative connector -->
     <div
         class="cards-row"
@@ -181,8 +204,8 @@
                     class="ghost-refine-card"
                     bind:this={refineBtn}
                     onclick={addRefinement}
-                    aria-label="Add refinement sketch"
-                    disabled={refining}
+                    aria-label="Refine this sketch"
+                    disabled={refining || pendingTrashFrom !== null || deleting}
                 >
                     <span class="ghost-plus" aria-hidden="true">+</span>
                     <span class="ghost-label">Refine</span>

@@ -14,12 +14,56 @@ import type {
   OpenRouterErrorDetail,
   OpenRouterErrorMetadata
 } from "./types";
-import { isEmbeddedImageUrl } from "../db/media";
+import { isRasterPreview } from "../db/media";
 import { readServerEvents } from "./sse";
 
 const BASE = "https://openrouter.ai/api/v1";
 const SITE_URL = "https://lumikeiju.dev/tarralappu/";
 const SITE_NAME = "Tarralappu";
+const MAX_RAW_ERROR_LENGTH = 16_384;
+
+function redactDiagnosticText(text: string, apiKey: string): string {
+  const redacted = apiKey ? text.replaceAll(apiKey, "[redacted]") : text;
+  return redacted
+    .replace(
+      /data:image\/[^\s"'<>;,]+(?:;[^\s"'<>;,]+)*,[^\s"'<>]+/gi,
+      "[image omitted]"
+    )
+    .replace(/("b64_json"\s*:\s*")[^"]*"/gi, '$1[image omitted]"');
+}
+
+function diagnosticCause(error: unknown, apiKey: string): Error | undefined {
+  return error instanceof Error
+    ? new Error(
+        redactDiagnosticText(error.message, apiKey).slice(
+          0,
+          MAX_RAW_ERROR_LENGTH
+        )
+      )
+    : undefined;
+}
+
+function redactDiagnosticValue(
+  value: unknown,
+  apiKey: string,
+  depth = 0
+): unknown {
+  if (typeof value === "string") return redactDiagnosticText(value, apiKey);
+  if (depth === 20) return "[nested details omitted]";
+  if (Array.isArray(value))
+    return value.map((entry) =>
+      redactDiagnosticValue(entry, apiKey, depth + 1)
+    );
+  if (!isResponseObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([field, entry]) => [
+      redactDiagnosticText(field, apiKey),
+      field === "b64_json"
+        ? "[image omitted]"
+        : redactDiagnosticValue(entry, apiKey, depth + 1)
+    ])
+  );
+}
 
 /**
  * Structured API error, per
@@ -50,19 +94,38 @@ export class OpenRouterApiError extends Error {
     generationId?: string;
     usage?: CompletionUsage;
     rawBody: string;
+    apiKey?: string;
   }) {
-    super(opts.message);
+    const apiKey = opts.apiKey ?? "";
+    super(
+      redactDiagnosticText(opts.message, apiKey).slice(0, MAX_RAW_ERROR_LENGTH)
+    );
     this.name = "OpenRouterApiError";
     this.status = opts.status;
-    this.metadata = opts.metadata ?? null;
-    this.errorType = (this.metadata?.error_type as string | undefined) ?? null;
+    this.metadata = isResponseObject(opts.metadata)
+      ? (redactDiagnosticValue(
+          opts.metadata,
+          apiKey
+        ) as OpenRouterErrorMetadata)
+      : null;
+    this.errorType =
+      typeof this.metadata?.error_type === "string"
+        ? this.metadata.error_type
+        : null;
     this.providerCode =
-      (this.metadata?.provider_code as string | undefined) ?? null;
+      typeof this.metadata?.provider_code === "string"
+        ? this.metadata.provider_code
+        : null;
     this.retryAfterSeconds = opts.retryAfterSeconds ?? null;
     this.inBand = opts.inBand ?? false;
     this.generationId = opts.generationId ?? "";
-    this.usage = opts.usage;
-    this.rawBody = opts.rawBody;
+    this.usage = isResponseObject(opts.usage)
+      ? (redactDiagnosticValue(opts.usage, apiKey) as CompletionUsage)
+      : undefined;
+    this.rawBody =
+      opts.rawBody.length > MAX_RAW_ERROR_LENGTH
+        ? `${opts.rawBody.slice(0, MAX_RAW_ERROR_LENGTH)}\n[details truncated]`
+        : opts.rawBody;
   }
 }
 
@@ -78,43 +141,95 @@ export class ImageResponseError extends Error {
   }
 }
 
-function prettyJson(text: string): string {
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return text;
-  }
+type ResponseMetadata = {
+  id?: string;
+  usage?: CompletionUsage;
+} & Partial<OpenRouterErrorBody>;
+
+function isResponseObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Best-effort parse of an OpenRouter `{ error: { code, message, metadata } }` body. */
-function parseErrorDetail(text: string): OpenRouterErrorDetail | null {
+/** Only short provider labels and identifiers belong in a saved result. */
+function metadataText(value: unknown, apiKey: string): string | undefined {
+  return typeof value === "string" &&
+    value.length <= 512 &&
+    value === redactDiagnosticText(value, apiKey)
+    ? value
+    : undefined;
+}
+
+function getGenerationId(res: Response, apiKey: string, id?: unknown): string {
+  return (
+    metadataText(id, apiKey) ||
+    metadataText(res.headers.get("X-Generation-Id"), apiKey) ||
+    ""
+  );
+}
+
+async function readBufferedResponse<T extends object>(
+  res: Response,
+  apiKey: string,
+  signal: AbortSignal | undefined,
+  message: string
+): Promise<T & ResponseMetadata> {
   try {
-    const json = JSON.parse(text) as OpenRouterErrorBody;
-    if (json && typeof json === "object" && json.error) return json.error;
-  } catch {
-    /* not JSON — fall through */
+    const json: unknown = await res.json();
+    if (!isResponseObject(json)) throw new Error("Expected a response object.");
+    return json as T & ResponseMetadata;
+  } catch (error) {
+    if (signal?.aborted)
+      throw new DOMException("Generation cancelled", "AbortError");
+    if (error instanceof DOMException && error.name === "AbortError")
+      throw error;
+    throw new ImageResponseError(
+      message,
+      getGenerationId(res, apiKey),
+      undefined,
+      diagnosticCause(error, apiKey)
+    );
   }
-  return null;
 }
 
 async function apiErrorFromResponse(
-  res: Response
+  res: Response,
+  apiKey: string
 ): Promise<OpenRouterApiError> {
   const text = await res.text().catch(() => "");
-  const detail = parseErrorDetail(text);
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    // Gateways can send a plain-text error response.
+  }
+  const response = isResponseObject(json) ? (json as ResponseMetadata) : null;
+  const detail = response?.error;
+  const fallbackMessage = res.statusText || `HTTP ${res.status}`;
   const retryAfterHeader = res.headers.get("Retry-After");
   const retryAfterSeconds = retryAfterHeader ? Number(retryAfterHeader) : null;
   return new OpenRouterApiError({
     status: res.status,
-    message: detail?.message ?? res.statusText ?? `HTTP ${res.status}`,
+    message:
+      typeof detail?.message === "string" && detail.message
+        ? detail.message
+        : fallbackMessage,
     metadata: detail?.metadata ?? null,
+    generationId: getGenerationId(res, apiKey, response?.id),
+    usage: isResponseObject(response?.usage) ? response.usage : undefined,
     retryAfterSeconds:
       retryAfterSeconds !== null &&
       Number.isFinite(retryAfterSeconds) &&
       retryAfterSeconds > 0
         ? retryAfterSeconds
         : null,
-    rawBody: text ? prettyJson(text) : `HTTP ${res.status} ${res.statusText}`
+    rawBody:
+      json !== undefined
+        ? JSON.stringify(redactDiagnosticValue(json, apiKey), null, 2)
+        : redactDiagnosticText(
+            text || `HTTP ${res.status} ${res.statusText}`.trimEnd(),
+            apiKey
+          ),
+    apiKey
   });
 }
 
@@ -127,16 +242,25 @@ async function apiErrorFromResponse(
 function apiErrorFromChoiceError(
   detail: OpenRouterErrorDetail,
   fullResponse: unknown,
-  generation: Pick<CompletionResponse, "id" | "usage">
+  generation: Pick<CompletionResponse, "id" | "usage">,
+  apiKey: string
 ): OpenRouterApiError {
   return new OpenRouterApiError({
     status: typeof detail.code === "number" ? detail.code : 0,
-    message: detail.message,
+    message:
+      typeof detail.message === "string" && detail.message
+        ? detail.message
+        : "OpenRouter returned an invalid provider error.",
     metadata: detail.metadata ?? null,
     inBand: true,
     generationId: generation.id,
     usage: generation.usage,
-    rawBody: JSON.stringify(fullResponse, null, 2)
+    rawBody: JSON.stringify(
+      redactDiagnosticValue(fullResponse, apiKey),
+      null,
+      2
+    ),
+    apiKey
   });
 }
 
@@ -197,24 +321,20 @@ export async function chatCompletion(
   apiKey: string,
   signal?: AbortSignal
 ): Promise<CompletionResponse> {
-  const res = await fetch(`${BASE}/chat/completions`, {
-    method: "POST",
-    redirect: "error",
-    signal,
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-      "HTTP-Referer": SITE_URL,
-      "X-Title": SITE_NAME
-    },
-    body: JSON.stringify(body)
-  });
+  const res = await postGeneration("chat/completions", body, apiKey, signal);
 
   if (!res.ok) {
-    throw await apiErrorFromResponse(res);
+    throw await apiErrorFromResponse(res, apiKey);
   }
 
-  const json = (await res.json()) as CompletionResponse & OpenRouterErrorBody;
+  const invalidMessage = "OpenRouter returned an invalid chat response.";
+  const json = await readBufferedResponse<CompletionResponse>(
+    res,
+    apiKey,
+    signal,
+    invalidMessage
+  );
+  const id = getGenerationId(res, apiKey, json.id);
 
   // Request-level errors return a non-2xx status (handled above). Errors
   // that occur while the model is producing output still return HTTP 200,
@@ -222,13 +342,35 @@ export async function chatCompletion(
   // https://openrouter.ai/docs/api/reference/errors-and-debugging
   const choiceError = json.error ?? json.choices?.[0]?.error;
   if (choiceError) {
-    throw apiErrorFromChoiceError(choiceError, json, {
-      id: json.id || res.headers.get("X-Generation-Id") || "",
-      usage: json.usage
-    });
+    throw apiErrorFromChoiceError(
+      choiceError,
+      json,
+      { id, usage: json.usage },
+      apiKey
+    );
   }
 
-  return json;
+  if (!Array.isArray(json.choices))
+    throw new ImageResponseError(invalidMessage, id, json.usage);
+  const choice = json.choices[0];
+  if (
+    choice?.message?.images?.length &&
+    choice.finish_reason &&
+    choice.finish_reason !== "stop"
+  )
+    throw new ImageResponseError(
+      "The chat response ended before image generation completed.",
+      id,
+      json.usage
+    );
+  const content = choice?.message?.content;
+  if (apiKey && typeof content === "string" && content.includes(apiKey))
+    throw new ImageResponseError(
+      "OpenRouter returned sensitive text. The response was discarded.",
+      id,
+      json.usage
+    );
+  return { choices: json.choices, usage: json.usage, id };
 }
 
 /** Callbacks for observing a streamed generation as chunks arrive. */
@@ -258,23 +400,12 @@ export async function chatCompletionStream(
   signal: AbortSignal | undefined,
   callbacks: StreamCallbacks = {}
 ): Promise<CompletionResponse> {
-  const res = await fetch(`${BASE}/chat/completions`, {
-    method: "POST",
-    redirect: "error",
-    signal,
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-      "HTTP-Referer": SITE_URL,
-      "X-Title": SITE_NAME
-    },
-    body: JSON.stringify(body)
-  });
+  const res = await postGeneration("chat/completions", body, apiKey, signal);
 
   if (!res.ok) {
-    throw await apiErrorFromResponse(res);
+    throw await apiErrorFromResponse(res, apiKey);
   }
-  let id = res.headers.get("X-Generation-Id") ?? "";
+  let id = getGenerationId(res, apiKey);
   if (!res.body)
     throw new ImageResponseError("Streaming response has no body.", id);
 
@@ -287,10 +418,10 @@ export async function chatCompletionStream(
   try {
     await readServerEvents(res.body, (data) => {
       const chunk = JSON.parse(data) as CompletionChunk;
-      if (!chunk || typeof chunk !== "object" || Array.isArray(chunk))
+      if (!isResponseObject(chunk))
         throw new Error("Invalid chat stream record.");
-      if (chunk.id) id = chunk.id;
-      if (chunk.usage) usage = chunk.usage;
+      id = metadataText(chunk.id, apiKey) || id;
+      if (isResponseObject(chunk.usage)) usage = { ...usage, ...chunk.usage };
       if (chunk.error) midStreamError = chunk.error;
 
       const choice = chunk.choices?.[0];
@@ -299,7 +430,7 @@ export async function chatCompletionStream(
       if (choice?.delta?.images?.length) {
         choice.delta.images.forEach((image, index) => (images[index] = image));
         callbacks.onImages?.(
-          images.filter((image) => isEmbeddedImageUrl(image?.image_url?.url))
+          images.filter((image) => isRasterPreview(image?.image_url?.url))
         );
       }
       if (choice?.finish_reason) finishReason = choice.finish_reason;
@@ -314,7 +445,7 @@ export async function chatCompletionStream(
       "OpenRouter returned an invalid or interrupted chat stream.",
       id,
       usage,
-      error
+      diagnosticCause(error, apiKey)
     );
   }
 
@@ -323,7 +454,8 @@ export async function chatCompletionStream(
     throw apiErrorFromChoiceError(
       midStreamError,
       { id, usage, error: midStreamError },
-      { id, usage }
+      { id, usage },
+      apiKey
     );
   if (finishReason !== "stop")
     throw new ImageResponseError(
@@ -352,9 +484,46 @@ function imageDataUrl(base64: string, mediaType = "image/png"): string {
   return `data:${mediaType};base64,${base64}`;
 }
 
+function imageMetadata(
+  json: ImageGenerationResponse,
+  apiKey: string
+): CompletionResponse["imageMetadata"] {
+  const metadata: NonNullable<CompletionResponse["imageMetadata"]> = {};
+  for (const field of [
+    "size",
+    "quality",
+    "background",
+    "output_format"
+  ] as const) {
+    const value = metadataText(json[field], apiKey);
+    if (value) metadata[field] = value;
+  }
+  const usage = json.svg_usage;
+  const model = metadataText(usage?.model, apiKey);
+  if (usage && model) {
+    const { input_tokens, output_tokens, reasoning_tokens, total_tokens } =
+      usage;
+    if (
+      [input_tokens, output_tokens, reasoning_tokens, total_tokens].every(
+        (count) => Number.isSafeInteger(count) && count >= 0
+      )
+    )
+      metadata.svg_usage = {
+        model,
+        input_tokens,
+        output_tokens,
+        reasoning_tokens,
+        total_tokens
+      };
+  }
+  return metadata;
+}
+
 function normalizedImageResponse(
   json: ImageGenerationResponse,
-  generationId: string
+  generationId: string,
+  apiKey: string,
+  usage = json.usage
 ): CompletionResponse {
   if (
     !Array.isArray(json.data) ||
@@ -366,7 +535,7 @@ function normalizedImageResponse(
     throw new ImageResponseError(
       "OpenRouter returned no valid completed image.",
       generationId,
-      json.usage
+      usage
     );
   }
   return {
@@ -387,24 +556,41 @@ function normalizedImageResponse(
         finish_reason: "stop"
       }
     ],
-    usage: json.usage,
-    imageMetadata: {
-      size: json.size,
-      quality: json.quality,
-      background: json.background,
-      output_format: json.output_format,
-      svg_usage: json.svg_usage
-    }
+    usage,
+    imageMetadata: imageMetadata(json, apiKey)
   };
 }
 
-function imageRequestHeaders(apiKey: string): HeadersInit {
-  return {
-    Authorization: `Bearer ${apiKey}`,
-    "Content-Type": "application/json",
-    "HTTP-Referer": SITE_URL,
-    "X-Title": SITE_NAME
-  };
+async function postGeneration(
+  route: "images" | "chat/completions",
+  body: CompletionRequest | ImageGenerationRequest,
+  apiKey: string,
+  signal?: AbortSignal
+): Promise<Response> {
+  try {
+    return await fetch(`${BASE}/${route}`, {
+      method: "POST",
+      redirect: "error",
+      signal,
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        "HTTP-Referer": SITE_URL,
+        "X-Title": SITE_NAME
+      },
+      body: JSON.stringify(body)
+    });
+  } catch (error) {
+    if (
+      signal?.aborted ||
+      (error instanceof DOMException && error.name === "AbortError")
+    )
+      throw new DOMException("Generation cancelled", "AbortError");
+    // The board treats a transport failure as a potentially billable attempt.
+    throw new TypeError(
+      diagnosticCause(error, apiKey)?.message ?? "OpenRouter request failed."
+    );
+  }
 }
 
 /** Generate through OpenRouter's normalized, model-aware Image API. */
@@ -413,44 +599,26 @@ export async function imageGeneration(
   apiKey: string,
   signal?: AbortSignal
 ): Promise<CompletionResponse> {
-  const res = await fetch(`${BASE}/images`, {
-    method: "POST",
-    redirect: "error",
+  const res = await postGeneration("images", body, apiKey, signal);
+
+  if (!res.ok) throw await apiErrorFromResponse(res, apiKey);
+
+  const json = await readBufferedResponse<ImageGenerationResponse>(
+    res,
+    apiKey,
     signal,
-    headers: imageRequestHeaders(apiKey),
-    body: JSON.stringify(body)
-  });
-
-  if (!res.ok) throw await apiErrorFromResponse(res);
-
-  const generationId = res.headers.get("X-Generation-Id") ?? "";
-  let json: ImageGenerationResponse & { error?: OpenRouterErrorDetail };
-  try {
-    json = (await res.json()) as typeof json;
-  } catch (error) {
-    if (signal?.aborted)
-      throw new DOMException("Generation cancelled", "AbortError");
-    if (error instanceof DOMException && error.name === "AbortError")
-      throw error;
-    throw new ImageResponseError(
-      "OpenRouter returned an invalid image response.",
-      generationId,
-      undefined,
-      error
-    );
-  }
-  if (!json || typeof json !== "object" || Array.isArray(json))
-    throw new ImageResponseError(
-      "OpenRouter returned an invalid image response.",
-      generationId
-    );
+    "OpenRouter returned an invalid image response."
+  );
+  const generationId = getGenerationId(res, apiKey, json.id);
   if (json.error)
-    throw apiErrorFromChoiceError(json.error, json, {
-      id: generationId,
-      usage: json.usage
-    });
+    throw apiErrorFromChoiceError(
+      json.error,
+      json,
+      { id: generationId, usage: json.usage },
+      apiKey
+    );
 
-  return normalizedImageResponse(json, generationId);
+  return normalizedImageResponse(json, generationId, apiKey);
 }
 
 /** Stream normalized Image API partials and return the completed response. */
@@ -460,29 +628,22 @@ export async function imageGenerationStream(
   signal: AbortSignal | undefined,
   callbacks: StreamCallbacks = {}
 ): Promise<CompletionResponse> {
-  const res = await fetch(`${BASE}/images`, {
-    method: "POST",
-    redirect: "error",
-    signal,
-    headers: imageRequestHeaders(apiKey),
-    body: JSON.stringify(body)
-  });
+  const res = await postGeneration("images", body, apiKey, signal);
 
-  if (!res.ok) throw await apiErrorFromResponse(res);
+  if (!res.ok) throw await apiErrorFromResponse(res, apiKey);
   if (!res.body)
     throw new ImageResponseError(
       "Streaming response has no body.",
-      res.headers.get("X-Generation-Id") ?? ""
+      getGenerationId(res, apiKey)
     );
 
-  let finalData: ImageGenerationResponseData[] | null = null;
+  let completed: ImageGenerationResponse | undefined;
   let usage: CompletionUsage | undefined;
   let streamError: OpenRouterErrorDetail | null = null;
-  let generationId = res.headers.get("X-Generation-Id") ?? "";
-  let metadata: CompletionResponse["imageMetadata"];
+  let generationId = getGenerationId(res, apiKey);
 
   function handleEvent(data: string): void {
-    let event: {
+    type ImageEvent = {
       type?: string;
       id?: string;
       b64_json?: string;
@@ -492,10 +653,12 @@ export async function imageGenerationStream(
       data?: ImageGenerationResponseData[];
       error?: OpenRouterErrorDetail;
     } & NonNullable<CompletionResponse["imageMetadata"]>;
-    event = JSON.parse(data) as typeof event;
+    const event = JSON.parse(data) as ImageEvent;
+    if (!isResponseObject(event))
+      throw new Error("Invalid image stream record.");
 
-    if (event.id) generationId = event.id;
-    if (event.usage) usage = event.usage;
+    generationId = metadataText(event.id, apiKey) || generationId;
+    if (isResponseObject(event.usage)) usage = { ...usage, ...event.usage };
     if (event.error) {
       streamError = event.error;
       return;
@@ -506,21 +669,17 @@ export async function imageGenerationStream(
       typeof event.b64_json === "string"
     ) {
       const url = imageDataUrl(event.b64_json, event.media_type);
-      if (isEmbeddedImageUrl(url))
+      if (isRasterPreview(url))
         callbacks.onImages?.([{ type: "image_url", image_url: { url } }]);
     }
     if (event.type === "image_generation.completed") {
-      finalData =
-        event.data ??
-        (event.b64_json
-          ? [{ b64_json: event.b64_json, media_type: event.media_type }]
-          : []);
-      metadata = {
-        size: event.size,
-        quality: event.quality,
-        background: event.background,
-        output_format: event.output_format,
-        svg_usage: event.svg_usage
+      completed = {
+        ...event,
+        data:
+          event.data ??
+          (event.b64_json
+            ? [{ b64_json: event.b64_json, media_type: event.media_type }]
+            : [])
       };
     }
   }
@@ -536,7 +695,7 @@ export async function imageGenerationStream(
       "OpenRouter returned an invalid or interrupted image stream.",
       generationId,
       usage,
-      error
+      diagnosticCause(error, apiKey)
     );
   }
 
@@ -544,20 +703,18 @@ export async function imageGenerationStream(
     throw apiErrorFromChoiceError(
       streamError,
       { id: generationId, usage, error: streamError },
-      { id: generationId, usage }
+      { id: generationId, usage },
+      apiKey
     );
   if (signal?.aborted)
     throw new DOMException("Generation cancelled", "AbortError");
-  if (!finalData)
+  if (!completed)
     throw new ImageResponseError(
       "Image stream ended without a completed image. Partial previews were not saved.",
       generationId,
       usage
     );
-  return normalizedImageResponse(
-    { data: finalData, usage, ...metadata },
-    generationId
-  );
+  return normalizedImageResponse(completed, generationId, apiKey, usage);
 }
 
 /**

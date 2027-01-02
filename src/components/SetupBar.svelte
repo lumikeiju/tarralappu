@@ -2,18 +2,34 @@
     import ApiKeyPanel from "./ApiKeyPanel.svelte";
     import ThemeToggle from "./ThemeToggle.svelte";
     import CostMeter from "./CostMeter.svelte";
-    import { settings, persistSettings } from "../lib/state/settings.svelte";
+    import {
+        settings,
+        persistSettings,
+        settingsNotice
+    } from "../lib/state/settings.svelte";
+    import { MAX_CONCURRENCY, normalizeConcurrency } from "../lib/queue/queue";
 
     let showKey = $state(false);
+    let barHeight = $state(0);
+
+    // The sticky controls wrap as the window narrows or costs change.
+    $effect(() => {
+        const root = document.documentElement;
+        root.style.setProperty("--setup-bar-height", `${barHeight}px`);
+        return () => {
+            root.style.removeProperty("--setup-bar-height");
+        };
+    });
 
     function onConcurrencyChange(e: Event) {
-        settings.concurrency =
-            parseInt((e.target as HTMLInputElement).value, 10) || 1;
+        const input = e.currentTarget as HTMLInputElement;
+        settings.concurrency = normalizeConcurrency(input.valueAsNumber);
+        input.value = String(settings.concurrency);
         void persistSettings();
     }
 </script>
 
-<header class="setup-bar">
+<header class="setup-bar" bind:offsetHeight={barHeight}>
     <div class="setup-bar__left">
         <span class="app-title">Tarralappu</span>
 
@@ -37,7 +53,7 @@
             <input
                 type="number"
                 min="1"
-                max="8"
+                max={MAX_CONCURRENCY}
                 value={settings.concurrency}
                 onchange={onConcurrencyChange}
                 class="concurrency-input"
@@ -71,6 +87,10 @@
     </div>
 </header>
 
+{#if settingsNotice.error}
+    <p role="alert" class="settings-error">{settingsNotice.error}</p>
+{/if}
+
 {#if showKey}
     <div id="key-panel" class="key-panel-dropdown">
         <ApiKeyPanel />
@@ -78,6 +98,11 @@
 {/if}
 
 <style>
+    .settings-error {
+        padding: 8px 18px;
+        color: var(--clr-danger);
+        background: var(--clr-danger-bg);
+    }
     /* Desk-rail / shelf feel */
     .setup-bar {
         position: sticky;
@@ -110,6 +135,16 @@
         color: var(--clr-text);
         letter-spacing: 0.04em;
         margin: 0;
+    }
+    @media (min-height: 30rem) {
+        :global(html) {
+            scroll-padding-top: calc(var(--setup-bar-height, 0px) + 8px);
+        }
+    }
+    @media (height < 30rem) {
+        .setup-bar {
+            position: relative;
+        }
     }
     .key-panel-dropdown {
         background: var(--setupbar-bg);

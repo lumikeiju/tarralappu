@@ -1,5 +1,6 @@
 <script lang="ts">
     import type { ModelCapabilities } from "../lib/openrouter/types";
+    import { unsupportedOutputReset } from "../lib/openrouter/options";
     import {
         effectiveOption,
         supportsReasoningEffort,
@@ -116,46 +117,47 @@
         effectiveOption(background ?? "auto", backgrounds) ?? ""
     );
     const outputFormatValue = $derived(outputFormat ?? "");
+    const reset = $derived(
+        capabilities && !capabilities.advanced.pending
+            ? unsupportedOutputReset(
+                  { outputCount, outputFormat, outputCompression, seed },
+                  capabilities
+              )
+            : null
+    );
 
-    function setOutputCount(value: string) {
-        const parsed = Number(value);
-        if (!Number.isFinite(parsed)) return;
-        onChange({
-            outputCount: Math.min(maxOutputs, Math.max(1, Math.trunc(parsed)))
-        });
-    }
-
-    function setCompression(value: string) {
-        if (value.trim() === "") {
-            onChange({ outputCompression: null });
-            return;
-        }
-        const parsed = Number(value);
-        if (!Number.isFinite(parsed) || !compressionRange) return;
-        onChange({
-            outputCompression: Math.min(
-                compressionRange.max,
-                Math.max(compressionRange.min, Math.trunc(parsed))
-            )
-        });
-    }
-
-    function setSeed(value: string) {
-        if (value.trim() === "") {
-            onChange({ seed: null });
-            return;
-        }
-        const parsed = Number(value);
-        if (!Number.isFinite(parsed)) return;
-        onChange({
-            seed: Math.min(
-                Number.MAX_SAFE_INTEGER,
-                Math.max(0, Math.trunc(parsed))
-            )
-        });
+    // A clamped value can equal the existing prop. In that case Svelte won't
+    // rerender the input, so show the exact value the request will use.
+    function readInteger<T extends number | null>(
+        input: HTMLInputElement,
+        fallback: T
+    ): number | T {
+        const value = Number.isFinite(input.valueAsNumber)
+            ? Math.min(
+                  Number(input.max || Number.MAX_SAFE_INTEGER),
+                  Math.max(Number(input.min), Math.trunc(input.valueAsNumber))
+              )
+            : fallback;
+        input.value = value?.toString() ?? "";
+        return value;
     }
 </script>
 
+{#if reset}
+    <div class="unavailable">
+        <p>
+            Some saved output settings are unavailable for this model. Reload
+            the catalog or clear those settings to continue.
+        </p>
+        <button
+            type="button"
+            class="btn-ghost"
+            onclick={() => reset && onChange(reset)}
+        >
+            Reset unavailable output settings
+        </button>
+    </div>
+{/if}
 {#if show}
     <div class="resolution-controls">
         {#if aspectRatios.length > 0}
@@ -241,7 +243,9 @@
                     step="1"
                     value={outputCountValue}
                     onchange={(e) =>
-                        setOutputCount((e.target as HTMLInputElement).value)}
+                        onChange({
+                            outputCount: readInteger(e.currentTarget, 1)
+                        })}
                 />
                 <span class="range-hint">of {maxOutputs}</span>
             </label>
@@ -283,7 +287,12 @@
                     value={compressionValue}
                     placeholder="Auto"
                     onchange={(e) =>
-                        setCompression((e.target as HTMLInputElement).value)}
+                        onChange({
+                            outputCompression: readInteger(
+                                e.currentTarget,
+                                null
+                            )
+                        })}
                     aria-label="Output compression"
                     disabled={outputFormat !== "jpeg" &&
                         outputFormat !== "webp"}
@@ -305,7 +314,7 @@
                     value={seedValue}
                     placeholder="Random"
                     onchange={(e) =>
-                        setSeed((e.target as HTMLInputElement).value)}
+                        onChange({ seed: readInteger(e.currentTarget, null) })}
                     aria-label="Random seed"
                 />
             </label>
@@ -368,6 +377,13 @@
 {/if}
 
 <style>
+    .unavailable {
+        font-size: 0.8125rem;
+        color: var(--clr-text-2);
+    }
+    .unavailable button {
+        margin-top: 4px;
+    }
     .resolution-controls {
         display: flex;
         gap: 8px;
@@ -375,6 +391,7 @@
     }
     .res-label {
         display: flex;
+        max-width: 100%;
         align-items: center;
         gap: 4px;
         font-size: 0.8125rem;
@@ -383,6 +400,7 @@
         white-space: nowrap;
     }
     .res-label select {
+        min-width: 0;
         width: auto;
         font-size: 0.8125rem;
         padding: 2px 6px;

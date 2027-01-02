@@ -3,7 +3,8 @@
         getDisplayImage,
         createObjectUrl,
         revokeObjectUrl,
-        setImageDescription
+        setImageDescription,
+        watchImageDescription
     } from "../lib/db/images";
     import type { StoredImage } from "../lib/db/schema";
 
@@ -35,9 +36,11 @@
     $effect(() => {
         const id = imageId;
         let cancelled = false;
+        let stopWatching: (() => void) | undefined;
         const urls: string[] = [];
         image = null;
         error = "";
+        status = "";
         playing = false;
         description = "";
         void getDisplayImage(id)
@@ -45,6 +48,13 @@
                 if (cancelled) return;
                 image = stored;
                 description = stored.description ?? "";
+                stopWatching = watchImageDescription(id, (value) => {
+                    if (!image) return;
+                    if (description === (image.description ?? ""))
+                        description = value;
+                    image.description = value || undefined;
+                    status = "";
+                });
                 originalUrl = createObjectUrl(stored.blob);
                 urls.push(originalUrl);
                 posterUrl = stored.poster
@@ -59,6 +69,7 @@
             });
         return () => {
             cancelled = true;
+            stopWatching?.();
             urls.forEach(revokeObjectUrl);
         };
     });
@@ -79,18 +90,20 @@
 
     async function saveDescription() {
         if (!image) return;
+        const id = image.id;
         const value = description.trim();
         if (value === (image.description ?? "")) return;
         error = "";
         try {
-            await setImageDescription(image.id, value);
-            image = { ...image, description: value || undefined };
+            await setImageDescription(id, value);
+            if (id !== imageId || description.trim() !== value) return;
             description = value;
             status = value
                 ? "Image description saved."
                 : "Image description cleared.";
         } catch (cause) {
-            error = cause instanceof Error ? cause.message : String(cause);
+            if (id === imageId)
+                error = cause instanceof Error ? cause.message : String(cause);
         }
     }
 </script>

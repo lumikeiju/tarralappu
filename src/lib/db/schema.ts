@@ -1,4 +1,10 @@
-import { openDB, type DBSchema, type IDBPDatabase } from "idb";
+import {
+  openDB,
+  type DBSchema,
+  type IDBPDatabase,
+  type IDBPTransaction,
+  type StoreNames
+} from "idb";
 import type {
   AdvancedImageOptions,
   ImageGenerationRequest,
@@ -191,11 +197,13 @@ interface TarralappuDB extends DBSchema {
   settings: { key: string; value: AppSettings };
 }
 
-let _db: IDBPDatabase<TarralappuDB> | null = null;
+let connection: Promise<IDBPDatabase<TarralappuDB>> | undefined;
 
-export async function getDB(): Promise<IDBPDatabase<TarralappuDB>> {
-  if (_db) return _db;
-  _db = await openDB<TarralappuDB>("tarralappu", 1, {
+export function getDB(): Promise<IDBPDatabase<TarralappuDB>> {
+  return (connection ??= openDB<TarralappuDB>("tarralappu", 1, {
+    terminated() {
+      connection = undefined;
+    },
     upgrade(db) {
       db.createObjectStore("boards", { keyPath: "id" });
 
@@ -212,8 +220,37 @@ export async function getDB(): Promise<IDBPDatabase<TarralappuDB>> {
 
       db.createObjectStore("settings", { keyPath: "id" });
     }
-  });
-  return _db;
+  }).catch((error) => {
+    connection = undefined;
+    throw error;
+  }));
+}
+
+/** Only await IndexedDB operations inside the callback. Abort on application
+ * errors too, even if all earlier database requests individually succeeded. */
+export async function writeTransaction<
+  const Stores extends readonly StoreNames<TarralappuDB>[],
+  Result
+>(
+  stores: Stores,
+  write: (
+    tx: IDBPTransaction<TarralappuDB, Stores, "readwrite">
+  ) => Promise<Result>
+): Promise<Result> {
+  const tx = (await getDB()).transaction(stores, "readwrite");
+  try {
+    const result = await write(tx);
+    await tx.done;
+    return result;
+  } catch (error) {
+    try {
+      tx.abort();
+    } catch {
+      // A failed database request may already have aborted the transaction.
+    }
+    await tx.done.catch(() => {});
+    throw error;
+  }
 }
 
 export const DEFAULT_BOARD_ID = "default";

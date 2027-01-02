@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onDestroy, tick } from "svelte";
+    import { noteRotation } from "../lib/util/id";
     import {
         boardState,
         addPromptNote,
@@ -20,20 +21,7 @@
     const cap = $derived(boardState.board?.settings.sessionCostCapUsd ?? null);
     const capReached = $derived(cap !== null && getSessionBudgetUsed() >= cap);
 
-    // Deterministic per-note rotation from its id (stable, no Math.random).
-    function noteRotation(id: string): number {
-        let h = 5381;
-        for (let i = 0; i < id.length; i++) {
-            h = (((h << 5) + h) ^ id.charCodeAt(i)) >>> 0;
-        }
-        return ((h % 15) - 7) * 0.14; // range ≈ [-0.98, 0.98] deg
-    }
-
-    const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
-    const pendingEdits = new Map<
-        string,
-        Partial<Pick<PromptNote, "name" | "text">>
-    >();
+    const noteWrites = new Map<string, Promise<void>>();
     let addNoteButton = $state<HTMLButtonElement>();
     let cancelButton = $state<HTMLButtonElement>();
     let generatingNoteId = $state<string | null>(null);
@@ -59,25 +47,15 @@
         };
     }
 
-    async function flushNote(id: string) {
-        clearTimeout(debounceTimers.get(id));
-        debounceTimers.delete(id);
-        const edits = pendingEdits.get(id);
-        if (!edits) return;
-        await updatePromptNote(id, edits);
-        if (pendingEdits.get(id) === edits) pendingEdits.delete(id);
-    }
-
     async function randomize(id: string) {
         if (generatingNoteId !== null) return;
-        clearTimeout(debounceTimers.get(id));
         feedback = null;
         generatingNoteId = id;
         controller = new AbortController();
         await tick();
         cancelButton?.focus();
         try {
-            await flushNote(id);
+            await noteWrites.get(id);
             const result = await generateRandomPrompt(id, {
                 signal: controller.signal
             });
@@ -119,14 +97,17 @@
     }
 
     async function removeNote(id: string) {
-        clearTimeout(debounceTimers.get(id));
-        debounceTimers.delete(id);
-        pendingEdits.delete(id);
+        const index = notes.findIndex((note) => note.id === id);
+        try {
+            await removePromptNote(id);
+            noteWrites.delete(id);
+        } catch (cause) {
+            reportError(id, cause);
+            return;
+        }
         const nextSelection = new Set(selectedNoteIds);
         nextSelection.delete(id);
         selectedNoteIds = nextSelection;
-        const index = notes.findIndex((note) => note.id === id);
-        await removePromptNote(id);
         await tick();
         const nextNote = notes[index] ?? notes[index - 1];
         if (nextNote) {
@@ -143,15 +124,17 @@
             nextSelection.delete(id);
             selectedNoteIds = nextSelection;
         }
-        pendingEdits.set(id, { ...pendingEdits.get(id), [field]: value });
-        clearTimeout(debounceTimers.get(id));
-        debounceTimers.set(
-            id,
-            setTimeout(() => {
-                void flushNote(id).catch((cause: unknown) =>
-                    reportError(id, cause)
-                );
-            }, 400)
+        // Board state changes synchronously. All actions read the same text
+        // while the database write is pending.
+        const write = updatePromptNote(id, { [field]: value });
+        noteWrites.set(id, write);
+        void write.then(
+            () => {
+                if (noteWrites.get(id) === write) noteWrites.delete(id);
+            },
+            (cause) => {
+                if (noteWrites.get(id) === write) reportError(id, cause);
+            }
         );
     }
 
@@ -159,7 +142,17 @@
     let copyResetTimer: ReturnType<typeof setTimeout>;
 
     async function copyNote(id: string, text: string) {
-        await navigator.clipboard.writeText(text);
+        try {
+            await navigator.clipboard.writeText(text);
+        } catch {
+            reportError(
+                id,
+                new Error(
+                    "Could not copy the prompt. Select the text and copy it manually."
+                )
+            );
+            return;
+        }
         copiedId = id;
         clearTimeout(copyResetTimer);
         copyResetTimer = setTimeout(() => {
@@ -167,8 +160,17 @@
         }, 1200);
     }
 
-    function onAdd() {
-        void addPromptNote();
+    async function onAdd() {
+        sendError = "";
+        try {
+            const id = await addPromptNote();
+            await tick();
+            if (document.activeElement === addNoteButton) {
+                document.getElementById(`prompt-note-${id}`)?.focus();
+            }
+        } catch (cause) {
+            sendError = humanizeError(cause);
+        }
     }
 
     const selectedNotes = $derived(
@@ -200,14 +202,8 @@
         sendDialogIsBulk = false;
     }
     function handleSend(modelIds: string[]) {
-        const promptEntries = sendDialogNotes.map((note) => ({
-            id: note.id,
-            text: pendingEdits.get(note.id)?.text ?? note.text
-        }));
-        const noteIds = promptEntries.map((entry) => entry.id);
-        const prompts = promptEntries
-            .map((entry) => entry.text)
-            .filter((text) => text.trim());
+        const noteIds = sendDialogNotes.map((note) => note.id);
+        const prompts = sendDialogNotes.map((note) => note.text);
         const wasBulk = sendDialogIsBulk;
         if (prompts.length === 0 || modelIds.length === 0) return;
 
@@ -216,13 +212,13 @@
         sendStatus = "";
         void (async () => {
             try {
-                for (const id of noteIds) await flushNote(id);
+                await Promise.all(noteIds.map((id) => noteWrites.get(id)));
                 await sendPromptsToModels(prompts, modelIds);
                 const draftCount = prompts.length * modelIds.length;
                 sendStatus = `Created ${draftCount} prompt draft${draftCount === 1 ? "" : "s"}.`;
                 if (wasBulk) selectedNoteIds = new Set();
             } catch (cause) {
-                sendError = `${humanizeError(cause)} Some drafts may already have been created.`;
+                sendError = `Could not create drafts. ${humanizeError(cause)}`;
             } finally {
                 sendingPrompts = false;
             }
@@ -241,7 +237,6 @@
 
     onDestroy(() => {
         destroyed = true;
-        for (const timer of debounceTimers.values()) clearTimeout(timer);
         clearTimeout(copyResetTimer);
         controller?.abort();
     });
@@ -261,7 +256,9 @@
                 class="btn-primary"
                 type="button"
                 onclick={openSelectedSendDialog}
-                disabled={sendingPrompts}
+                disabled={sendingPrompts ||
+                    (generatingNoteId !== null &&
+                        selectedNoteIds.has(generatingNoteId))}
             >
                 Send to…
             </button>
@@ -347,7 +344,7 @@
                     aria-label="Send this prompt to one or more models"
                     title="Send to…"
                     disabled={sendingPrompts ||
-                        !note.text ||
+                        !note.text.trim() ||
                         generatingNoteId === note.id}
                 >
                     ➤
@@ -425,7 +422,7 @@
             class="prompt-note-add"
             bind:this={addNoteButton}
             onclick={onAdd}
-            aria-label="Add a new prompt note"
+            aria-label="Add Note to Prompt Board"
         >
             <span class="prompt-note-add__plus" aria-hidden="true">+</span>
             <span>Add Note</span>
